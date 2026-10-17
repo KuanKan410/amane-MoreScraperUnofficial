@@ -223,6 +223,49 @@ def search_candidates(html: str) -> list[tuple[str, str]]:
     return out
 
 
+# ---------- 纯函数：解析 title 页字段 ----------
+
+_PAGE_TITLE_RE = re.compile(r"<title>\s*(.*?)\s*(?:-\s*iafd\.com.*)?</title>", re.S | re.I)
+_BIO_RE = re.compile(
+    r'<p class="bioheading">(.*?)</p>\s*<p class="biodata">(.*?)</p>', re.S | re.I
+)
+_CASTBOX_RE = re.compile(
+    r'<div class="castbox">\s*<a[^>]+href="[^"]*?/person\.rme/id=[0-9a-f-]{36}"[^>]*>(.*?)</a>',
+    re.S | re.I,
+)
+_UNKNOWN = {"", "unknown", "na", "n/a", "not specified"}
+
+
+def extract_title_fields(html: str) -> dict:
+    text = html or ""
+    bio: dict[str, str] = {}
+    for m in _BIO_RE.finditer(text):
+        lab = _text_of(m.group(1))
+        if lab and lab not in bio:
+            bio[lab] = _text_of(m.group(2))
+
+    tm = _PAGE_TITLE_RE.search(text)
+    title = _squash(tm.group(1)) if tm else ""
+
+    def _clean(v: str | None) -> str | None:
+        s = _squash(v or "")
+        return None if s.lower() in _UNKNOWN else s
+
+    actors = [_clean(x) for x in _CASTBOX_RE.findall(text)]
+
+    return {
+        "title": title,
+        "release": _norm_iafd_date(bio.get("Release Date", "")),
+        "runtime": _norm_minutes(bio.get("Minutes", "")),
+        "studio": _clean(bio.get("Studio")),
+        "distributor": _clean(bio.get("Distributor")),
+        "director": _clean(bio.get("Director")),
+        "all_girl": _clean(bio.get("All-Girl")),
+        "all_male": _clean(bio.get("All-Male")),
+        "actors": [a for a in actors if a],
+    }
+
+
 def _norm_minutes(raw: str) -> int | None:
     s = _squash(raw or "")
     m = re.match(r"^\s*(\d+)\s*$", s)
