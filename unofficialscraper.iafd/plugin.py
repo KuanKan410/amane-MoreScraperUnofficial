@@ -529,7 +529,7 @@ class Plugin(FilmSourcePlugin):
         return SourceDescriptor(
             id="unofficialscraper.iafd",
             name="iafd.com (欧美电影元数据)",
-            version="0.1.0",
+            version="0.1.1",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             content_types=frozenset({"western"}),
             metadata_fields=frozenset(
