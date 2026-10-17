@@ -16,7 +16,7 @@ IAFD（Internet Adult Film Database，iafd.com）欧美电影元数据源。标�
 
 ## 站点实测细节
 - 可抓性：标题搜索和详情页均可通过纯 HTTP 请求获取，无需浏览器或反爬绕过工具
-- 内容类型：`content_types={"american"}`，仅适配美国地区内容
+- 内容类型：`content_types={"western"}`，适配欧美地区内容
 - 请求方式：纯 HTTP，不依赖 JavaScript 渲染或浏览器环境
 
 ## 配置项表
@@ -42,7 +42,7 @@ IAFD（Internet Adult Film Database，iafd.com）欧美电影元数据源。标�
 - 搜索无结果：确认搜索关键词格式正确，IAFD 的标题搜索支持英文片名
 
 ## content_types 说明
-本插件仅支持美国地区内容，因此配置中需设置`content_types={"american"}`，无需修改其他内容。
+本插件支持欧美（Western）内容，因此配置中需设置`content_types={"western"}`；在 Amane 内容路由里把 `unofficialscraper.iafd` 勾进 `western` 内容类型。
 
 ---
 

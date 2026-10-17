@@ -529,7 +529,7 @@ class Plugin(FilmSourcePlugin):
             name="iafd.com (欧美电影元数据)",
             version="0.1.0",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
-            content_types=frozenset({"american"}),
+            content_types=frozenset({"western"}),
             metadata_fields=frozenset(
                 {"title", "release", "runtime", "studio",
                  "director", "actors", "source_url", "external_id"}
