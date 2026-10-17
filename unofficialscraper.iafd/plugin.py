@@ -207,6 +207,22 @@ def _norm_iafd_date(raw: str) -> str | None:
     return m.group(0) if m else None
 
 
+# ---------- 纯函数：解析搜索页候选 ----------
+
+_TITLE_ANCHOR_RE = re.compile(
+    r'<a[^>]+href="[^"]*?/title\.rme/id=([0-9a-f]{8}-[0-9a-f-]{27})"[^>]*>(.*?)</a>',
+    re.S | re.I,
+)
+
+
+def search_candidates(html: str) -> list[tuple[str, str]]:
+    """从综合搜索结果页抽出 (uuid, 片名) 候选列表，保持页面顺序。"""
+    out: list[tuple[str, str]] = []
+    for m in _TITLE_ANCHOR_RE.finditer(html or ""):
+        out.append((m.group(1), _text_of(m.group(2))))
+    return out
+
+
 def _norm_minutes(raw: str) -> int | None:
     s = _squash(raw or "")
     m = re.match(r"^\s*(\d+)\s*$", s)
