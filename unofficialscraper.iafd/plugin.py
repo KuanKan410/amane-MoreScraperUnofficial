@@ -266,6 +266,32 @@ def extract_title_fields(html: str) -> dict:
     }
 
 
+# ---------- 选题逻辑 ----------
+
+
+def pick_candidate(
+    candidates: list[tuple[str, str]], query_title: str, query_year: int | None = None
+) -> str | None:
+    """从候选里选一个 uuid。
+
+    标题先用归一化精确匹配；给了年份则优先命中「标题 + 年份」整体一致的候选
+    （IAFD 可能有 ``Big Wet Butts 3`` 与 ``Big Wet Butts 3 (2010)`` 并存），
+    否则回落纯标题匹配。
+    """
+    nt = _norm_title(query_title) or ""
+    if not nt:
+        return None
+    if query_year:
+        ny = _norm_title(f"{query_title} {query_year}")
+        for uid, raw in candidates:
+            if _norm_title(raw) == ny:
+                return uid
+    for uid, raw in candidates:
+        if _norm_title(raw) == nt:
+            return uid
+    return None
+
+
 def _norm_minutes(raw: str) -> int | None:
     s = _squash(raw or "")
     m = re.match(r"^\s*(\d+)\s*$", s)
