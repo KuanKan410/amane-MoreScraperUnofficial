@@ -19,6 +19,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -143,6 +144,11 @@ WebClient = _API["WebClient"]
 # ---------- 站点常量 ----------
 
 BASE = "https://www.iafd.com"
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
 
 
 # ---------- 纯函数：文本 ----------
@@ -292,6 +298,23 @@ def pick_candidate(
     return None
 
 
+def _year_in_title(raw: str) -> int | None:
+    """从未被打散的查询里抽出 4 位年份（如文件名里的 2010）。"""
+    m = re.search(r"\b(19|20)\d{2}\b", raw or "")
+    return int(m.group(0)) if m else None
+
+
+def _metadata_field_names() -> set[str]:
+    """宿主 MediaMetadata 认得的字段名；拿不到就返回空集（不过滤）。"""
+    try:
+        fields = getattr(MediaMetadata, "model_fields", None)  # pydantic v2
+        if callable(fields) or fields is None:
+            fields = getattr(MediaMetadata, "__fields__", {})  # pydantic v1
+        return set(fields.keys())
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def _norm_minutes(raw: str) -> int | None:
     s = _squash(raw or "")
     m = re.match(r"^\s*(\d+)\s*$", s)
@@ -346,7 +369,147 @@ class IafdConfig(BaseModel):
 
 
 class IafdProvider(FilmSourceProvider):
-    """标题 → 搜索 → title 详情页（完整实现在本计划任务 6 落地，此处为可编译桩）。"""
+    """标题 → 搜索 → title 详情页。"""
+
+    def __init__(self, context, config):
+        self._http = context.http_client
+        self._config = config
+        self._data_dir = Path(context.data_dir)
+        self._debug_dir = self._data_dir / "debug"
+
+    # ---------- 主流程 ----------
+
+    async def fetch(self, query, options=None):
+        title = (getattr(query, "title", None) or "").strip()
+        if not title:
+            self._log("跳过：查询里没有标题")
+            return None
+        year = getattr(query, "year", None) or _year_in_title(title)
+        url = self._search_url(title)
+        self._log(f"=== 开始 {title} year={year} → {url}")
+
+        search_html, err = await self._get(url)
+        if err:
+            return self._miss(title, [err])
+        if not search_html:
+            return self._miss(title, ["空响应"])
+        if self._is_challenge(search_html):
+            return self._miss(title, ["撞到 Cloudflare 挑战页"])
+        cands = search_candidates(search_html)
+        if not cands:
+            return self._miss(title, ["搜索结果里没有影片候选"])
+        uuid = pick_candidate(cands, title, year)
+        if not uuid:
+            return self._miss(title, [f"没有标题精确匹配的结果（{len(cands)} 个候选）"])
+        detail_url = self._detail_url(uuid)
+        dpage, derr = await self._get(detail_url)
+        if derr:
+            return self._miss(title, [derr])
+        if not dpage:
+            return self._miss(title, ["详情页空响应"])
+        if self._config.debug_save_pages:
+            self._dump(f"{_safe_name(uuid)}.html", dpage)
+        data = extract_title_fields(dpage)
+        if not data.get("title"):
+            return self._miss(title, ["详情页没有片名（站点可能改版）"])
+        if _norm_title(data["title"]) != _norm_title(title):
+            return self._miss(title, [f"详情页片名不符：{data['title']}"])
+        return self._build_meta(title, uuid, detail_url, data)
+
+    def _build_meta(self, title: str, uuid: str, url: str, data: dict):
+        kwargs: dict[str, object] = {
+            "number": uuid,
+            "title": data["title"],
+            "source_url": url,
+            "external_id": uuid,
+        }
+        for key, src in (("release", "release"), ("runtime", "runtime"), ("studio", "studio")):
+            if data.get(src):
+                kwargs[key] = data[src]
+        if self._config.include_director and data.get("director"):
+            kwargs["director"] = data["director"]
+        if self._config.include_actors and data.get("actors"):
+            kwargs["actors"] = list(data["actors"])
+        allowed = _metadata_field_names()
+        if allowed:
+            kwargs = {k: v for k, v in kwargs.items() if k in allowed}
+        self._log("组装完成: " + ", ".join(f"{k}={str(v)[:60]}" for k, v in kwargs.items()))
+        return MediaMetadata(**kwargs)  # type: ignore[misc]
+
+    def _search_url(self, title: str) -> str:
+        base = (self._config.base_url or BASE).rstrip("/")
+        return base + "/ramesearch.asp?searchtype=comprehensive&searchstring=" + quote(title)
+
+    def _detail_url(self, uuid: str) -> str:
+        return (self._config.base_url or BASE).rstrip("/") + f"/title.rme/id={uuid}"
+
+    def _miss(self, number: str, notes: list[str]):
+        detail = "; ".join(notes) if notes else "没有任何可用来源"
+        self._log(f"未命中 {number}：{detail}")
+        if self._config.report_misses:
+            raise SourceError(FailureReason.NO_USABLE_METADATA, detail=f"iafd: {detail}")
+        return None
+
+    # ---------- 网络 ----------
+
+    async def _get(self, url: str) -> tuple[str | None, str | None]:
+        attempts = max(0, self._config.request_retries) + 1
+        delay = self._config.request_retry_delay
+        last_err = "未知错误"
+        for i in range(1, attempts + 1):
+            await asyncio.sleep(self._config.rate_limit)  # 限速
+            try:
+                text = await self._http.get_html(url, headers=self._headers())
+                if text:
+                    return text, None
+                last_err = "空响应"
+            except SourceError as exc:  # type: ignore[misc]
+                status = getattr(exc, "http_status", None)
+                reason = getattr(getattr(exc, "reason", None), "value", str(exc))
+                if status in (404, 410):
+                    return None, f"HTTP {status}：站点未收录 {url}"
+                last_err = f"HTTP {status or '-'} {reason}"
+            except Exception as exc:  # noqa: BLE001
+                last_err = f"{type(exc).__name__}: {exc}"
+            if i < attempts:
+                self._log(f"抓取失败（{last_err}），{delay:.1f}s 后重试（{i}/{attempts - 1}）")
+                await asyncio.sleep(delay)
+                delay += self._config.request_retry_delay
+        return None, last_err
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": _DEFAULT_UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+
+    def _is_challenge(self, text: str) -> bool:
+        low = (text or "")[:8000].lower()
+        return any(marker in low for marker in (
+            "just a moment", "cf-chl", "checking your browser",
+            "cloudflare", "attention required", "enable javascript and cookies",
+        ))
+
+    # ---------- 诊断 ----------
+
+    def _log(self, message: str) -> None:
+        if not self._config.debug_dump:
+            return
+        try:
+            self._debug_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with (self._debug_dir / "debug.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] {message}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _dump(self, name: str, text: str) -> None:
+        try:
+            self._debug_dir.mkdir(parents=True, exist_ok=True)
+            (self._debug_dir / name).write_text(text, encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class Plugin(FilmSourcePlugin):
