@@ -12,6 +12,7 @@ Amane 媒体库的非官方补充元数据源插件合集。基于 Amane 官方�
 | `esl1.supjav` | 0.2.1 | `fc2` / `censored` / `uncensored` | supjav.com | 通用 JAV 元数据，覆盖三条路由 |
 | `unofficialscraper.fc2cmadb` | 0.1.0 | `fc2` | fc2cmadb.com | FC2 无码破解库。需本机浏览器登录一次（会话复用）；对「登录才可见」的条目标返回 404，插件撞 404 自动回落已登录浏览器兜底 |
 | `unofficialscraper.fd2ppv` | 0.1.0 | `fc2` | fd2ppv.cc | FC2 元数据，含剧照墙（`extrafanart`）。详情页在 Cloudflare 挑战后，撞挑战自动起浏览器兜底 |
+| `unofficialscraper.iafd` | 0.1.0 | `american` | iafd.com | 欧美电影元数据（标题搜索，纯 HTTP）。片名/发行日/时长/片商/导演/演员；无封面字段 |
 
 ## 各插件文档
 
@@ -25,6 +26,7 @@ Amane 媒体库的非官方补充元数据源插件合集。基于 Amane 官方�
 | `esl1.supjav` | [esl1.supjav/README.md](esl1.supjav/README.md) |
 | `unofficialscraper.fc2cmadb` | [unofficialscraper.fc2cmadb/README.md](unofficialscraper.fc2cmadb/README.md) |
 | `unofficialscraper.fd2ppv` | [unofficialscraper.fd2ppv/README.md](unofficialscraper.fd2ppv/README.md) |
+| `unofficialscraper.iafd` | [unofficialscraper.iafd/README.md](unofficialscraper.iafd/README.md) |
 
 ## 安装方式
 

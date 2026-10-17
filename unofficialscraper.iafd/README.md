@@ -1,0 +1,46 @@
+# unofficialscraper.iafd —— IAFD（欧美电影元数据）
+
+IAFD（Internet Adult Film Database，iafd.com）欧美电影元数据源。标题搜索 + 详情页解析，纯 HTTP，无需浏览器。
+
+## 覆盖字段
+| 字段 | 来源 | 备注 |
+| --- | --- | --- |
+| title | 详情页片名 | 必填 |
+| release | Release Date | YYYY-MM-DD |
+| runtime | Minutes | 分钟 |
+| studio | Studio 链接 | |
+| director | Director 链接 | 可关 include_director |
+| actors | Performers 区 | 过滤 Unknown |
+
+**不提供**：封面（poster）、剧情、标签、剧照——IAFD 标题页无这些来源，请用其它源兜底封面。
+
+## 站点实测细节
+- 可抓性：标题搜索和详情页均可通过纯 HTTP 请求获取，无需浏览器或反爬绕过工具
+- 内容类型：`content_types={"american"}`，仅适配美国地区内容
+- 请求方式：纯 HTTP，不依赖 JavaScript 渲染或浏览器环境
+
+## 配置项表
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `include_director` | 开 | 是否获取导演信息 |
+| `max_retries` | 2 | 请求失败后的重试次数 |
+| `request_delay` | 1.0 | 请求间隔（秒），避免限速 |
+
+## 反爬与限速注意事项
+- IAFD 无 Cloudflare 托管挑战，纯 HTTP 请求即可正常获取内容
+- 需注意请求速率，避免频繁请求导致 IP 被临时限制（建议按`max_retries`和`request_delay`配置使用）
+
+## 排错指引
+- 请求超时：检查网络连接，适当增加`request_delay`延长请求间隔
+- 字段缺失：确认详情页对应 CSS 选择器是否变更，可通过调试日志检查返回的 HTML 内容
+- 搜索无结果：确认搜索关键词格式正确，IAFD 的标题搜索支持英文片名番号
+
+## content_types 说明
+本插件仅支持美国地区内容，因此配置中需设置`content_types={"american"}`，无需修改其他内容。
+
+---
+
+## 开发自测
+```bash
+python -m pytest tests/test_iafd_parse.py -q   # 离线解析测试
+```
