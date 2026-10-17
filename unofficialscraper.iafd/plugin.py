@@ -209,8 +209,8 @@ def _norm_iafd_date(raw: str) -> str | None:
             mon_n = _MONTHS.get(mon.lower()) or 0
             if mon_n:
                 return f"{y}-{mon_n:02d}-{int(d):02d}"
-    m = re.search(r"\b(19|20)\d{2}\b", s)
-    return m.group(0) if m else None
+    # 只有年月齐全才返回（spec 承诺 YYYY-MM-DD 可降级 YYYY-MM）；裸年份不喂给宿主
+    return None
 
 
 # ---------- 纯函数：解析搜索页候选 ----------
@@ -264,10 +264,7 @@ def extract_title_fields(html: str) -> dict:
         "release": _norm_iafd_date(bio.get("Release Date", "")),
         "runtime": _norm_minutes(bio.get("Minutes", "")),
         "studio": _clean(bio.get("Studio")),
-        "distributor": _clean(bio.get("Distributor")),
         "director": _clean(bio.get("Director")),
-        "all_girl": _clean(bio.get("All-Girl")),
-        "all_male": _clean(bio.get("All-Male")),
         "actors": [a for a in actors if a],
     }
 
