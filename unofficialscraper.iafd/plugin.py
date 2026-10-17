@@ -145,6 +145,78 @@ WebClient = _API["WebClient"]
 BASE = "https://www.iafd.com"
 
 
+# ---------- 纯函数：文本 ----------
+
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_SPACE_RE = re.compile(r"\s+")
+
+
+def _strip_tags(fragment: str) -> str:
+    return _TAG_STRIP_RE.sub(" ", fragment or "")
+
+
+def _squash(text: str) -> str:
+    return _SPACE_RE.sub(" ", (text or "")).strip()
+
+
+def _text_of(fragment: str) -> str:
+    """去标签 + 解 HTML 实体 + 折叠空白。"""
+    return _squash(_html.unescape(_strip_tags(fragment)))
+
+
+def _safe_name(text: str) -> str:
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", (text or "").strip())[:80] or "x"
+
+
+# ---------- 纯函数：标题 / 日期 / 时长归一化 ----------
+
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "september": 9, "oct": 10, "october": 10,
+    "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_DATE_RE = re.compile(r"(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})")
+_DATE2_RE = re.compile(r"([A-Za-z]{3,9})\s+(\d{1,2})[,]?\s+(\d{4})")
+
+
+def _norm_title(raw: str) -> str:
+    """标题 → 大小写归一化的精确匹配键（去 HTML、折叠空白、去重音/符号）。"""
+    s = _squash(_html.unescape(_strip_tags(raw or "")))
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^0-9a-z]+", " ", s.lower()).strip()
+
+
+def _norm_iafd_date(raw: str) -> str | None:
+    s = _squash(raw or "")
+    if not s:
+        return None
+    for rx in (_DATE_RE, _DATE2_RE):
+        m = rx.search(s)
+        if m:
+            g0, g1, g2 = m.groups()
+            if g0.isdigit():
+                d, mon, y = g0, g1, g2
+            else:
+                mon, d, y = g0, g1, g2
+            mon_n = _MONTHS.get(mon.lower()) or 0
+            if mon_n:
+                return f"{y}-{mon_n:02d}-{int(d):02d}"
+    m = re.search(r"\b(19|20)\d{2}\b", s)
+    return m.group(0) if m else None
+
+
+def _norm_minutes(raw: str) -> int | None:
+    s = _squash(raw or "")
+    m = re.match(r"^\s*(\d+)\s*$", s)
+    if m:
+        n = int(m.group(1))
+        return n or None
+    m = re.match(r"^\s*(\d+)\s*min", s, re.I)
+    return int(m.group(1)) if m else None
+
+
 class IafdConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
