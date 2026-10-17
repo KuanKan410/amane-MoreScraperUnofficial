@@ -377,9 +377,11 @@ class IafdProvider(FilmSourceProvider):
     # ---------- 主流程 ----------
 
     async def fetch(self, query, options=None):
-        title = (getattr(query, "title", None) or "").strip()
+        # amane 对欧美片把标识(片名)放在 query.number，title 常为空，需回退
+        raw = getattr(query, "title", None) or getattr(query, "number", None) or ""
+        title = str(raw).strip()
         if not title:
-            self._log("跳过：查询里没有标题")
+            self._log("跳过：查询里没有标题/番号")
             return None
         year = getattr(query, "year", None) or _year_in_title(title)
         url = self._search_url(title)
