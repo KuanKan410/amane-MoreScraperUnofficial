@@ -407,6 +407,8 @@ class IafdProvider(FilmSourceProvider):
             return self._miss(title, [derr])
         if not dpage:
             return self._miss(title, ["详情页空响应"])
+        if self._is_challenge(dpage):
+            return self._miss(title, ["详情页撞到 Cloudflare 挑战页"])
         if self._config.debug_save_pages:
             self._dump(f"{_safe_name(uuid)}.html", dpage)
         data = extract_title_fields(dpage)
@@ -486,9 +488,15 @@ class IafdProvider(FilmSourceProvider):
 
     def _is_challenge(self, text: str) -> bool:
         low = (text or "")[:8000].lower()
+        # 只信高特异性挑战标记：真实 IAFD 页面正文自带被动 cloudflare 信标 /
+        # cloudflare-static 静态链路，宽泛地查 "cloudflare" 会把每页都误判成挑战页。
         return any(marker in low for marker in (
-            "just a moment", "cf-chl", "checking your browser",
-            "cloudflare", "attention required", "enable javascript and cookies",
+            "just a moment",
+            "checking your browser",
+            "attention required",
+            "enable javascript and cookies",
+            "_cf_chl_opt",
+            "cf-chl-block",
         ))
 
     # ---------- 诊断 ----------
