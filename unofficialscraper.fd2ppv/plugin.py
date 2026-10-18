@@ -285,12 +285,42 @@ _WORK_TAGS_RE = re.compile(
     r'<div[^>]*class="[^"]*work-tags[^"]*"[^>]*>(.*?)</div>', re.S | re.I
 )
 _TAG_LINK_RE = re.compile(r'<a[^>]+href="[^"]*/tags/[^"]*"[^>]*>(.*?)</a>', re.S | re.I)
+# 站点自己的 imgs.min.js 会把 .work-photos 里的纯文本 URL 改写成轮播 <img>，
+# URL 从此只存在于 data-src / src 属性里；而 .work-original-photos 是同一批
+# URL 的纯文本副本，JS 从不触碰它 —— 所以优先读它。
+_WORK_ORIG_PHOTOS_RE = re.compile(
+    r'<div[^>]*class="[^"]*work-original-photos[^"]*"[^>]*>(.*?)</div>', re.S | re.I
+)
 _WORK_PHOTOS_RE = re.compile(
     r'<div[^>]*class="[^"]*work-photos[^"]*"[^>]*>(.*?)</div>', re.S | re.I
 )
 _ARTIST_RE = re.compile(
     r'<h3[^>]*class="[^"]*artist-name[^"]*"[^>]*>(.*?)</h3>', re.S | re.I
 )
+
+
+def _work_photo_urls(html: str) -> list[str]:
+    """按可靠性取作品图片 URL。
+
+    1. .work-original-photos 的纯文本 URL —— JS 不改写，原始 HTML 与渲染后的
+       DOM 里都在。
+    2. .work-photos 的纯文本 URL —— 仅当 JS 尚未执行（服务端原始 HTML）时有。
+    """
+    text = html or ""
+    for pattern in (_WORK_ORIG_PHOTOS_RE, _WORK_PHOTOS_RE):
+        block = pattern.search(text)
+        if not block:
+            continue
+        urls: list[str] = []
+        for raw in _squash(_strip_tags(block.group(1))).split():
+            url = _canonical_image_url(raw)
+            if url.startswith("http"):
+                urls.append(url)
+        urls = _unique(urls)
+        if urls:
+            return urls
+    return []
+
 
 _UNKNOWN_LABELS = {"", "不詳", "不详"}
 
@@ -347,16 +377,11 @@ def _extract_work_fields(html: str) -> dict:
     # 4) 图片：FC2 官方域 = 封面；其余（xximgs）= 剧照墙
     poster = ""
     gallery: list[str] = []
-    pm = _WORK_PHOTOS_RE.search(text)
-    if pm:
-        for raw in _squash(_strip_tags(pm.group(1))).split():
-            url = _canonical_image_url(raw)
-            if not url.startswith("http"):
-                continue
-            if "contents.fc2.com" in url:
-                poster = url
-            else:
-                gallery.append(url)
+    for url in _work_photo_urls(text):
+        if "contents.fc2.com" in url:
+            poster = url
+        else:
+            gallery.append(url)
 
     # 5) 标签（必须限定在 .work-tags 内，否则会命中导航链接「タグ」）
     tags: list[str] = []
@@ -539,6 +564,10 @@ class Fd2PpvProvider(FilmSourceProvider):
             return self._miss(number, [f"详情页番号不符：{page_number}"])
         if not data.get("title"):
             return self._miss(number, ["详情页没有标题（站点可能改版 / 未收录）"])
+        if not any(
+            data.get(k) for k in ("release", "runtime", "studio", "actors", "poster", "gallery")
+        ):
+            self._log("警告：只解析到标题，正文疑似没抓全（DOM 被截断或站点改版）")
         return self._build_meta(number, digits, url, data)
 
     def _build_meta(self, number: str, digits: str, url: str, data: dict):
@@ -812,7 +841,7 @@ class Plugin(FilmSourcePlugin):
         return SourceDescriptor(
             id="unofficialscraper.fd2ppv",
             name="fd2ppv.cc (FC2 元数据)",
-            version="0.1.0",
+            version="0.1.1",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             content_types=frozenset({"fc2"}),
             metadata_fields=frozenset(
@@ -937,6 +966,15 @@ def find_browser(explicit: str | None = None) -> str | None:
 def looks_blocked(html: str) -> bool:
     low = (html or "").lower()
     return any(marker in low for marker in CHALLENGE_MARKERS)
+
+
+_WORK_BODY_MARKERS = ("work-title", "work-original-photos", "work-photos")
+
+
+def _has_work_body(html: str) -> bool:
+    """正文（而不只是 <head>）是否已经到齐。"""
+    low = (html or "").lower()
+    return any(marker in low for marker in _WORK_BODY_MARKERS)
 
 
 # ---------- 最小 WebSocket 客户端 ----------
@@ -1325,6 +1363,7 @@ def browser_fetch(
                 pass
 
             html = ""
+            body_seen = 0  # 连续观察到的「正文已到齐但 readyState 卡住」的轮次
             start = time.time()
             deadline = start + challenge_timeout
             # t=0 先导航；如果挑战卡住不动，过了一半时间再刷新一次
@@ -1354,11 +1393,26 @@ def browser_fetch(
                     continue
                 if not state:
                     continue
+                ready = state.split("\u0000", 1)[0]
                 try:
                     html = cdp.evaluate("document.documentElement.outerHTML") or ""
                 except Exception:  # noqa: BLE001
                     continue
-                if html and not looks_blocked(html):
+                if not html or looks_blocked(html):
+                    body_seen = 0
+                    continue
+                # 挑战页的 readyState 同样会是 complete，只看它不够：还要确认详情页
+                # 正文已到齐，否则会把只解析到 <head> 的半截 DOM 当成功交出去
+                # （task-17503 就是这样只拿到标题的）。
+                if not _has_work_body(html):
+                    body_seen = 0
+                    continue
+                if ready == "complete":
+                    break
+                # 正文到了但 readyState 卡在 interactive（某张图挂住）：再等一轮，
+                # 仍如此就收工，不把整个超时耗光。
+                body_seen += 1
+                if body_seen >= 2:
                     break
             cookies = []
             try:
