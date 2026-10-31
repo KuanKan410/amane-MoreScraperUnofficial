@@ -209,12 +209,13 @@ _SDK_API_NAMES = (
 
 # (模块, 该模块负责提供的名字) —— 顺序即优先级
 _API_PLAN = (
-    ("amane.plugins.api", ("FilmSourcePlugin", "FilmSourceProvider", "PluginContext")),
+    ("amane.plugins.api", (
+        "FilmSourcePlugin", "FilmSourceProvider", "PluginContext", "ConnectivityOutcome")),
     ("amane.plugins.models", ("SourceCapability", "SourceDescriptor")),
     ("amane.net.errors", ("FailureReason", "SourceError", "RequestError")),
     ("amane.net.http", ("WebClient",)),
     ("amane.crawlers.models", ("MediaMetadata", "SearchQuery", "FetchOptions")),
-    ("amane.plugin", _SDK_API_NAMES),  # 兜底：作者 SDK 壳
+    ("amane.plugin", (*_SDK_API_NAMES, "ConnectivityOutcome")),  # 兜底：作者 SDK 壳
 )
 
 
@@ -238,6 +239,9 @@ def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
 
 
 _API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
+
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+ConnectivityOutcome = _API.get("ConnectivityOutcome")
 
 
 def _write_import_report() -> None:
@@ -731,6 +735,31 @@ class JavArchiveProvider(FilmSourceProvider):
         self._data_dir = Path(context.data_dir)
         self._debug_dir = self._data_dir / "debug"
         self._search_cookies = _parse_pairs(config.search_cookie)
+
+    async def check_connectivity(self):
+        """探测站点首页；挑战页按「缺 clearance」跳过，而不是判定网络失败。
+
+        不用 HttpClient.check()：它会把来源永久写进 _browser_required，
+        之后所有 get_html 都改走宿主渲染，文章页的直连快路径就废了。
+        """
+        cls = ConnectivityOutcome
+        if cls is None:
+            return None
+        url = BASE.rstrip("/") + "/"
+        try:
+            text = await self._web.get_text(url)
+        except SourceError as exc:  # type: ignore[misc]
+            reason = getattr(exc, "reason", None)
+            status = getattr(exc, "http_status", None)
+            if reason in (
+                FailureReason.CLOUDFLARE_CHALLENGE,
+                FailureReason.CLOUDFLARE_BLOCKED,
+            ):
+                return cls.skipped("missing_credential", "cf_clearance")
+            return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
+        if _is_challenge(text):
+            return cls.skipped("missing_credential", "cf_clearance")
+        return cls.ok(url, 200)
 
     # ---------- 主流程 ----------
 
@@ -1947,7 +1976,7 @@ class Plugin(FilmSourcePlugin):
         return SourceDescriptor(
             id="esl1.javarchive",
             name="javarchive.com (FC2 兜底)",
-            version="0.7.0",
+            version="0.7.1",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             # 0.7.0：javarchive 实测收录有码片（如 SSIS-001 的原版/流出/
             # モザイク破壊/字幕多版本），故开放有码/无码两条路由；
