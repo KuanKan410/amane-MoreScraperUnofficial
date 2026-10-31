@@ -112,12 +112,13 @@ _SDK_API_NAMES = (
 )
 
 _API_PLAN = (
-    ("amane.plugins.api", ("FilmSourcePlugin", "FilmSourceProvider", "PluginContext")),
+    ("amane.plugins.api", (
+        "FilmSourcePlugin", "FilmSourceProvider", "PluginContext", "ConnectivityOutcome")),
     ("amane.plugins.models", ("SourceCapability", "SourceDescriptor")),
     ("amane.net.errors", ("FailureReason", "SourceError", "RequestError")),
     ("amane.net.http", ("WebClient",)),
     ("amane.crawlers.models", ("MediaMetadata", "SearchQuery", "FetchOptions")),
-    ("amane.plugin", _SDK_API_NAMES),  # 兜底：作者 SDK 壳
+    ("amane.plugin", (*_SDK_API_NAMES, "ConnectivityOutcome")),  # 兜底：作者 SDK 壳
 )
 
 
@@ -141,6 +142,9 @@ def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
 
 
 _API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
+
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+ConnectivityOutcome = _API.get("ConnectivityOutcome")
 
 
 def _write_import_report() -> None:
@@ -963,6 +967,34 @@ class Fc2PpvDbProvider(FilmSourceProvider):  # type: ignore[misc]
             "Accept-Language": "ja,zh-CN;q=0.9,en;q=0.8",
         }
 
+    async def check_connectivity(self):
+        """探测首页；挑战页按「缺 cf_clearance」跳过，而不是判定网络失败。
+
+        不用 HttpClient.check()：它会把来源永久写进 _browser_required，
+        之后所有 get_html 都改走宿主渲染，插件自己的 clearance 快路径就废了。
+        """
+        cls = ConnectivityOutcome
+        if cls is None:
+            return None
+        self._populate_session()
+        url = (self._cfg.base_url or BASE).rstrip("/") + "/"
+        try:
+            text = await self._http.web_client.get_text(
+                url, headers=self._headers(), cookies=self._cookie_dict()
+            )
+        except SourceError as exc:  # type: ignore[misc]
+            reason = getattr(exc, "reason", None)
+            status = getattr(exc, "http_status", None)
+            if reason in (
+                FailureReason.CLOUDFLARE_CHALLENGE,
+                FailureReason.CLOUDFLARE_BLOCKED,
+            ):
+                return cls.skipped("missing_credential", "cf_clearance")
+            return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
+        if self._is_challenge_body(text):
+            return cls.skipped("missing_credential", "cf_clearance")
+        return cls.ok(url, 200)
+
     # ---------- 抓取 ----------
 
     def _is_challenge_body(self, text: str) -> bool:
@@ -999,7 +1031,10 @@ class Fc2PpvDbProvider(FilmSourceProvider):  # type: ignore[misc]
             self._populate_session()
             used_cookie = self._cookie_header()
             try:
-                text = await self._http.get_html(
+                # 不用 get_html：它的 AUTO 兜底会把 cookie（含 HttpOnly
+                # cf_clearance）交给宿主渲染后端，而 bsk 会往用户真实浏览器里
+                # 写 cookie。这里的挑战处理由本插件的 CDP 负责。
+                text = await self._http.web_client.get_text(
                     url, headers=self._headers(), cookies=self._cookie_dict()
                 )
             except SourceError as exc:  # type: ignore[misc]
@@ -1281,7 +1316,7 @@ class Plugin(FilmSourcePlugin):  # type: ignore[misc]
         return SourceDescriptor(  # type: ignore[misc]
             id="esl1.fc2ppvdb",
             name="FC2PPV Database (fc2ppv-db.com)",
-            version="0.3.0",
+            version="0.3.1",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             # 声明 fc2，否则在 fc2 路由的下拉里根本看不到这个插件
             content_types=frozenset({"fc2"}),
