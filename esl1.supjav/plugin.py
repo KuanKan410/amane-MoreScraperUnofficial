@@ -150,12 +150,13 @@ _SDK_API_NAMES = (
 
 # (模块, 该模块负责提供的名字) —— 顺序即优先级
 _API_PLAN = (
-    ("amane.plugins.api", ("FilmSourcePlugin", "FilmSourceProvider", "PluginContext")),
+    ("amane.plugins.api", (
+        "FilmSourcePlugin", "FilmSourceProvider", "PluginContext", "ConnectivityOutcome")),
     ("amane.plugins.models", ("SourceCapability", "SourceDescriptor")),
     ("amane.net.errors", ("FailureReason", "SourceError", "RequestError")),
     ("amane.net.http", ("WebClient",)),
     ("amane.crawlers.models", ("MediaMetadata", "SearchQuery", "FetchOptions")),
-    ("amane.plugin", _SDK_API_NAMES),  # 兜底：作者 SDK 壳
+    ("amane.plugin", (*_SDK_API_NAMES, "ConnectivityOutcome")),  # 兜底：作者 SDK 壳
 )
 
 
@@ -179,6 +180,9 @@ def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
 
 
 _API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
+
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+ConnectivityOutcome = _API.get("ConnectivityOutcome")
 
 
 def _write_import_report() -> None:
@@ -1426,6 +1430,33 @@ class SupjavProvider(FilmSourceProvider):
                 kwargs["thumb_urls"] = [thumb]
         return MediaMetadata(**kwargs)
 
+    async def check_connectivity(self):
+        """探测首页；挑战页按「缺 cf_clearance」跳过，而不是判定网络失败。
+
+        不用 HttpClient.check()：它会把来源永久写进 _browser_required，
+        之后所有 get_html 都改走宿主渲染，插件自己的 clearance 快路径就废了。
+        """
+        cls = ConnectivityOutcome
+        if cls is None:
+            return None
+        url = (self._config.base_url or BASE).rstrip("/") + "/"
+        try:
+            text = await self._http.web_client.get_text(
+                url, headers=self._headers(), cookies=self._cookie_dict()
+            )
+        except SourceError as exc:  # type: ignore[misc]
+            reason = getattr(exc, "reason", None)
+            status = getattr(exc, "http_status", None)
+            if reason in (
+                FailureReason.CLOUDFLARE_CHALLENGE,
+                FailureReason.CLOUDFLARE_BLOCKED,
+            ):
+                return cls.skipped("missing_credential", "cf_clearance")
+            return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
+        if _is_challenge(text):
+            return cls.skipped("missing_credential", "cf_clearance")
+        return cls.ok(url, 200)
+
     # ---------- 网络 ----------
 
     async def _get(self, url: str) -> tuple[str | None, str | None]:
@@ -1443,7 +1474,10 @@ class SupjavProvider(FilmSourceProvider):
             index += 1
             challenged = False
             try:
-                text = await self._http.get_html(
+                # 不用 get_html：它的 AUTO 兜底会把 cookie（含 HttpOnly
+                # cf_clearance）交给宿主渲染后端，而 bsk 会往用户真实浏览器里
+                # 写 cookie。这里的挑战处理由本插件的 CDP 负责。
+                text = await self._http.web_client.get_text(
                     url,
                     headers=self._headers(),
                     cookies=self._cookie_dict(),
@@ -1789,7 +1823,7 @@ class Plugin(FilmSourcePlugin):
         return SourceDescriptor(
             id="esl1.supjav",
             name="supjav.com (JAV 在线片库)",
-            version="0.2.1",
+            version="0.2.2",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             # 本站收录有码 / 无码 / 中文字幕 / FC2 素人。
             # **想接到别的路由（chinese / amateur / hentai）就改这一行**，
