@@ -1447,10 +1447,11 @@ class SupjavProvider(FilmSourceProvider):
         except SourceError as exc:  # type: ignore[misc]
             reason = getattr(exc, "reason", None)
             status = getattr(exc, "http_status", None)
+            # 插件自己的 _get 也把 403 当挑战处理；探测结论必须与刮削路径一致。
             if reason in (
                 FailureReason.CLOUDFLARE_CHALLENGE,
                 FailureReason.CLOUDFLARE_BLOCKED,
-            ):
+            ) or status == 403:
                 return cls.skipped("missing_credential", "cf_clearance")
             return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
         if _is_challenge(text):
