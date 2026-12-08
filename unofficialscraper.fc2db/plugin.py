@@ -1058,7 +1058,7 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
         if not self._config.browser_fallback:
             return False
         self._log(f"Cloudflare 挑战：起浏览器过挑战（{url}）")
-        profile = Path(tempfile.mkdtemp(prefix="fc2ppvdb-"))
+        profile = Path(tempfile.mkdtemp(prefix="fc2db-"))
         try:
 
             def _run() -> dict[str, Any]:
@@ -1083,9 +1083,10 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
 
         for line in result.get("diag") or []:
             self._log(f"  浏览器诊断 {line}")
-        if result.get("blocked") or not result.get("cookie_header"):
+        cookie_header = str(result.get("cookie_header") or "")
+        if "cf_clearance=" not in cookie_header:
             self._dump("cloudflare.last.html", result.get("raw_html") or "")
-            self._log("过挑战失败：挑战没过（页面已存 cloudflare.last.html）")
+            self._log("过挑战失败：没拿到 cf_clearance（页面已存 cloudflare.last.html）")
             return False
 
         session = {
@@ -1675,6 +1676,10 @@ def browser_fetch(
         try:
             cdp.call("Page.enable", timeout=15)
             cdp.call("Runtime.enable", timeout=15)
+            try:
+                cdp.call("Network.enable", timeout=15)
+            except Exception:  # noqa: BLE001
+                pass
             for cookie_name, cookie_value in (extra_cookies or {}).items():
                 try:
                     cdp.call(
