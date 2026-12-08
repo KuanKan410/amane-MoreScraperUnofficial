@@ -226,6 +226,182 @@ def _split_aliases(raw: str) -> list[str]:
     return out
 
 
+# ---------- 纯函数：文本 / 作品页解析 ----------
+
+_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_JSONLD_RE = re.compile(
+    r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>', re.S | re.I
+)
+_H1_RE = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S | re.I)
+_PAGE_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
+_NUMBER_RE = re.compile(r"商品ID\s*</dt>\s*<dd>\s*(\d+)\s*</dd>", re.S | re.I)
+_RELEASE_RE = re.compile(r"販売日\s*</dt>\s*<dd>\s*([^<]+?)\s*</dd>", re.S | re.I)
+_RUNTIME_RE = re.compile(r"収録時間\s*</dt>\s*<dd>\s*([^<]+?)\s*</dd>", re.S | re.I)
+_SELLER_DD_RE = re.compile(r"作品販売者\s*</dt>\s*<dd[^>]*>(.*?)</dd>", re.S | re.I)
+_SELLER_LINK_RE = re.compile(
+    r'<a[^>]+href="[^"]*/seller/[^"]*"[^>]*>(.*?)</a>', re.S | re.I
+)
+_TAG_RE = re.compile(
+    r'<a[^>]+href="[^"]*/work-tags/[^"]*"[^>]*>(.*?)</a>', re.S | re.I
+)
+_ACTRESS_LINK_RE = re.compile(
+    r'<a[^>]+href="[^"]*/actress/(\d+)/[^"]*"[^>]*>(.*?)</a>', re.S | re.I
+)
+_OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', re.S | re.I
+)
+_OG_IMAGE_RE_R = re.compile(
+    r'<meta[^>]+content="([^"]+)"[^>]+property="og:image"', re.S | re.I
+)
+_TITLE_PREFIX_RE = re.compile(r"^\s*\[FC2-PPV-\d+\]\s*", re.I)
+_PAGE_TITLE_SUFFIX_RE = re.compile(r"\s*[–-]\s*FC2DB\s*$", re.I)
+_IMAGE_BAD_PREFIX = ("data:", "javascript:")
+
+
+def _strip_tags(fragment: str) -> str:
+    return _TAG_STRIP_RE.sub(" ", fragment or "")
+
+
+def _squash(text: str) -> str:
+    return _SPACE_RE.sub(" ", (text or "")).strip()
+
+
+def _text_of(fragment: str) -> str:
+    """去标签 + 解 HTML 实体 + 折叠空白。"""
+    return _squash(_html.unescape(_strip_tags(fragment)))
+
+
+def _clean_image(url: str | None) -> str | None:
+    s = _squash(url or "")
+    if not s or s.lower().startswith(_IMAGE_BAD_PREFIX):
+        return None
+    return s
+
+
+def _extract_jsonld(html: str) -> dict | None:
+    """取出第一个 ``VideoObject`` JSON-LD；损坏的脚本跳过。"""
+    for match in _JSONLD_RE.finditer(html or ""):
+        try:
+            data = json.loads(match.group(1))
+        except Exception:  # noqa: BLE001 - 页面偶尔带坏 JSON
+            continue
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if isinstance(item, dict) and item.get("@type") == "VideoObject":
+                return item
+    return None
+
+
+def _dedupe_names(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        name = _squash(item)
+        key = _norm_name(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
+
+def _actress_from_ld(actor) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in actor if isinstance(actor, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = _squash(item.get("name") or "")
+        url = str(item.get("url") or "")
+        m = re.search(r"/actress/(\d+)/", url)
+        if not name or name == "不明" or not m:
+            continue
+        aid = m.group(1)
+        if aid in seen:
+            continue
+        seen.add(aid)
+        out.append({"id": aid, "name": name})
+    return out
+
+
+def _actress_from_html(html: str) -> list[dict]:
+    marker = html.find("出演女優")
+    block = html[marker: marker + 4000] if marker >= 0 else html
+    out: list[dict] = []
+    seen: set[str] = set()
+    for aid, raw_name in _ACTRESS_LINK_RE.findall(block):
+        name = _text_of(raw_name)
+        if not name or name == "不明" or aid in seen:
+            continue
+        seen.add(aid)
+        out.append({"id": aid, "name": name})
+    return out
+
+
+def extract_work_fields(html: str) -> dict:
+    """解析作品页；JSON-LD 优先，HTML 回退。永不因缺字段抛异常。"""
+    text = html or ""
+    ld = _extract_jsonld(text) or {}
+
+    h1 = _H1_RE.search(text)
+    title = _text_of(h1.group(1)) if h1 else ""
+    title = _TITLE_PREFIX_RE.sub("", title).strip()
+    if not title:
+        tm = _PAGE_TITLE_RE.search(text)
+        if tm:
+            title = _PAGE_TITLE_SUFFIX_RE.sub("", _text_of(tm.group(1))).strip()
+
+    nm = _NUMBER_RE.search(text)
+    number = nm.group(1) if nm else ""
+    if not number:
+        ld_name = str(ld.get("name") or "")
+        dm = re.search(r"(\d{4,9})", ld_name)
+        number = dm.group(1) if dm else ""
+
+    release = _squash(str(ld.get("uploadDate") or ""))
+    if not release:
+        rm = _RELEASE_RE.search(text)
+        release = _squash(rm.group(1)) if rm else ""
+
+    duration = ld.get("duration")
+    if not duration:
+        um = _RUNTIME_RE.search(text)
+        duration = um.group(1) if um else ""
+    runtime = _norm_duration(duration)
+
+    studio = ""
+    publisher = ld.get("publisher")
+    if isinstance(publisher, dict):
+        studio = _squash(publisher.get("name") or "")
+    if not studio:
+        sm = _SELLER_DD_RE.search(text)
+        if sm:
+            link = _SELLER_LINK_RE.search(sm.group(1))
+            studio = _text_of(link.group(1)) if link else _text_of(sm.group(1))
+
+    tags = _dedupe_names([_text_of(x) for x in _TAG_RE.findall(text)])
+
+    actresses = _actress_from_ld(ld.get("actor"))
+    if not actresses:
+        actresses = _actress_from_html(text)
+
+    cover = _clean_image(ld.get("thumbnailUrl"))
+    if not cover:
+        om = _OG_IMAGE_RE.search(text) or _OG_IMAGE_RE_R.search(text)
+        cover = _clean_image(om.group(1)) if om else None
+
+    return {
+        "title": title,
+        "number": number,
+        "release": release,
+        "runtime": runtime,
+        "studio": studio or None,
+        "tags": tags,
+        "actresses": actresses,
+        "cover": cover,
+    }
+
+
 # ---------- 配置 ----------
 
 class Fc2DbConfig(BaseModel):  # type: ignore[misc]
