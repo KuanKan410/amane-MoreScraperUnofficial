@@ -19,11 +19,16 @@ import re
 import shutil
 import socket
 import struct
+import subprocess  # noqa: F401 - 内联 CDP 客户端需要
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
+import weakref
 from pathlib import Path
+from typing import Any
+from urllib.request import ProxyHandler, Request, build_opener
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -492,6 +497,90 @@ class AliasCache:
             pass
 
 
+class _SessionGate:
+    """进程级会话 / 浏览器互斥协调器。跨 provider 实例共享。"""
+
+    def __init__(self) -> None:
+        self._mutex = threading.Lock()
+        # 事件循环 → 锁。用弱引用，避免循环被回收后 key 残留（id 会被复用）。
+        self._locks: weakref.WeakKeyDictionary[Any, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._failed_at: dict[str, float] = {}
+        self.launches = 0
+        self.reuses = 0
+        self.already_open = 0  # 省下来的浏览器次数（差点又起一个）
+
+    def lock_for_current_loop(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._mutex:
+            lock = self._locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._locks[loop] = lock
+            return lock
+
+    def session(self, key: str, ttl: float) -> dict[str, Any] | None:
+        """取进程级缓存里仍然有效的会话；过期 / 不存在返回 None。"""
+        with self._mutex:
+            data = self._sessions.get(key)
+        if not data or not data.get("cookie_header"):
+            return None
+        if time.time() - float(data.get("ts", 0)) > ttl:
+            return None
+        return dict(data)
+
+    def any_session(self, key: str) -> dict[str, Any] | None:
+        """不看有效期，取缓存里最新的那条（用来在冷却期搏一把）。"""
+        with self._mutex:
+            data = self._sessions.get(key)
+        return dict(data) if data else None
+
+    def publish(self, key: str, session: dict[str, Any]) -> None:
+        """把一条新会话放进进程缓存（谁过完挑战，大家都看得见）。"""
+        with self._mutex:
+            self._sessions[key] = dict(session)
+
+    def note_launch(self) -> None:
+        with self._mutex:
+            self.launches += 1
+
+    def note_success(self, key: str) -> None:
+        with self._mutex:
+            self._failed_at.pop(key, None)
+
+    def note_reuse(self, spared: bool = False) -> None:
+        with self._mutex:
+            self.reuses += 1
+            if spared:
+                self.already_open += 1
+
+    def cooldown_left(self, key: str, cooldown: float) -> float:
+        with self._mutex:
+            last = self._failed_at.get(key)
+        if not last:
+            return 0.0
+        return max(0.0, cooldown - (time.time() - last))
+
+    def note_failure(self, key: str) -> None:
+        with self._mutex:
+            self._failed_at[key] = time.time()
+
+    def stats(self) -> tuple[int, int, int]:
+        with self._mutex:
+            return self.launches, self.reuses, self.already_open
+
+    def reset(self) -> None:
+        """测试用：清空进程级状态。"""
+        with self._mutex:
+            self._sessions.clear()
+            self._failed_at.clear()
+            self.launches = self.reuses = self.already_open = 0
+
+
+_GATE = _SessionGate()
+
 # ---------- 配置 ----------
 
 class Fc2DbConfig(BaseModel):  # type: ignore[misc]
@@ -641,6 +730,10 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
         self._log(f"=== 开始 {number} digits={canonical} → {url}")
 
         html, err = await self._get(url)
+        if err and "403" in err:
+            self._log("HTTP 403：按缺 cf_clearance 处理 → 申请会话")
+            if await self._ensure_session(url):
+                html, err = await self._get(url)
         if err:
             return self._miss(number, [err])
         if not html:
@@ -707,6 +800,9 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
         base = (self._config.base_url or BASE).rstrip("/")
         url = f"{base}/actress/{actress_id}/"
         html, err = await self._get(url)
+        if err and "403" in err:
+            if await self._ensure_session(url):
+                html, err = await self._get(url)
         if err or not html:
             return []
         if _is_challenge(html):
@@ -762,6 +858,223 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
                 return MediaMetadata(**kwargs)  # type: ignore[misc]
             raise
 
+    def _session_key(self) -> str:
+        """会话 / 冷却的共享键：同一个 data_dir 下所有 provider 实例共用一条。"""
+        return str(self._data_dir)
+
+    def _session_path(self) -> Path:
+        return self._data_dir / "cf_session.json"
+
+    def _read_disk_session(self) -> dict[str, Any] | None:
+        path = self._session_path()
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 半截 JSON / 文件正被写
+            return None
+        if isinstance(data, dict) and data.get("cookie_header"):
+            return data
+        return None
+
+    def _cookie_header(self) -> str:
+        return (self._session.get("cookie_header") or "").strip()
+
+    def _populate_session(self) -> None:
+        """把当前能拿到的最新会话装进 ``self._session``（尽力而为，不判有效期）。
+
+        顺序：内存 → 进程缓存 → 磁盘；配置里手填的 cookie 只作为**兜底种子**
+        （内存里一条都没有时才用）。这一点很关键：手填 cookie 一旦被浏览器
+        刷出来的新 cookie 取代，就不能在下一次 ``_populate_session()`` 时又把它
+        盖回去 —— 否则会一直拿着那条死 cookie 空转。
+        """
+        key = self._session_key()
+        ttl = float(self._config.session_ttl)
+        best_ts = (
+            float(self._session.get("ts", 0)) if self._session.get("cookie_header") else 0.0
+        )
+        if not best_ts and self._config.cookie.strip():
+            self._session = {
+                "cookie_header": self._config.cookie.strip(),
+                "user_agent": self._config.user_agent.strip() or _DEFAULT_UA,
+                "ts": time.time(),
+                "manual": True,
+            }
+            return
+        if best_ts and time.time() - best_ts <= ttl:
+            return  # 内存里那条还新鲜，不用再翻别处
+        shared = _GATE.any_session(key)
+        if shared and float(shared.get("ts", 0)) > best_ts:
+            self._session = shared
+            best_ts = float(shared.get("ts", 0))
+            self._log("会话来源：进程缓存（同一批的其它任务已过挑战）")
+        disk = self._read_disk_session()
+        if disk and float(disk.get("ts", 0)) > best_ts:
+            self._session = disk
+            self._log("会话来源：磁盘缓存")
+
+    def _adopt_shared_session(self, ttl: float) -> bool:
+        """有没有一条**仍然有效**的会话？有就装上并返回 True（意味着不用起浏览器）。
+
+        手填 cookie（``manual``）不算「有效会话」：它只是种子，能不能用要撞一次才知道。
+        否则它会骗过调用方，让 ``_get()`` 拿着同一条死 cookie 无限重试。
+        """
+        key = self._session_key()
+        best: dict[str, Any] = {}
+        for item in (self._session, _GATE.session(key, ttl), self._read_disk_session() or {}):
+            if not isinstance(item, dict) or not item.get("cookie_header"):
+                continue
+            if item.get("manual"):
+                continue
+            if time.time() - float(item.get("ts", 0)) > ttl:
+                continue
+            if float(item.get("ts", 0)) > float(best.get("ts", 0)):
+                best = item
+        if not best:
+            return False
+        self._session = dict(best)
+        _GATE.publish(key, best)  # 顺手回填进程缓存，供其它实例复用
+        return True
+
+    def _write_session(self, session: dict[str, Any]) -> None:
+        """原子落盘：先写临时文件再替换，避免别的进程读到半截 JSON。"""
+        try:
+            self._data_dir.mkdir(parents=True, exist_ok=True)
+            path = self._session_path()
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(session, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"会话写盘失败：{exc}")
+
+    async def _ensure_session(self, url: str, *, failed_cookie: str = "") -> bool:
+        """确保手上有可用的 Cloudflare 会话；批量并发时只放行一个浏览器。
+
+        ``failed_cookie`` 是本次刚被拒的那条 Cookie 头。只有当会话**确实被换掉了**
+        （新 cookie ≠ 旧 cookie）才返回 True —— 这是「不会拿着同一条死 cookie
+        空转」的硬保证。返回 False 表示过挑战这条路走不通，调用方应当把原因抛出去
+        （而不是静默返回 None）。
+        """
+        if not self._config.browser_fallback:
+            return False
+        cfg = self._config
+        key = self._session_key()
+        ttl = float(cfg.session_ttl)
+
+        def renewed() -> bool:
+            """手上这条是不是换过的新 cookie？"""
+            return bool(self._cookie_header()) and self._cookie_header() != failed_cookie.strip()
+
+        # ① 快路径：已经有有效会话（自己 / 进程缓存 / 磁盘）→ 直接复用
+        if self._adopt_shared_session(ttl) and renewed():
+            _GATE.note_reuse()
+            self._log("复用已有 Cloudflare 会话（不起浏览器）")
+            return True
+
+        if not cfg.browser_singleton:
+            # 关掉单例保护 = 回到旧行为（每个任务各起一个），仅供诊断对比
+            for attempt in range(1, max(1, int(cfg.browser_attempts)) + 1):
+                _GATE.note_launch()
+                if await self._refresh_session(url) and renewed():
+                    return True
+                if attempt < cfg.browser_attempts:
+                    await asyncio.sleep(1.5)
+            return False
+
+        # ② 抢闸门：同一时刻只有一个任务能去起浏览器，其余在锁上等结果
+        lock = _GATE.lock_for_current_loop()
+        async with lock:
+            # 双检 —— 等锁期间别人可能已经过完挑战了
+            if self._adopt_shared_session(ttl) and renewed():
+                _GATE.note_reuse(spared=True)
+                self._log("等锁期间拿到别的任务过好的会话（不起浏览器）")
+                return True
+
+            left = _GATE.cooldown_left(key, float(cfg.refresh_cooldown))
+            if left > 0:
+                self._log(f"过挑战刚失败过，冷却中（还剩 {left:.0f}s）→ 本次不再起浏览器")
+                return False
+
+            # 惊群阻尼：锁一放开，等待者会同时醒来重试，错开一点点
+            await asyncio.sleep(random.uniform(0.2, 0.8))
+            if self._adopt_shared_session(ttl) and renewed():
+                _GATE.note_reuse(spared=True)
+                self._log("阻尼等待期间拿到会话（不起浏览器）")
+                return True
+
+            attempts = max(1, int(cfg.browser_attempts))
+            launches, reuses, spared = _GATE.stats()
+            self._log(
+                f"闸门放行：起浏览器过挑战（本进程累计启动 {launches + 1} 次 / "
+                f"复用 {reuses} 次 / 拦下重复启动 {spared} 次）"
+            )
+            for attempt in range(1, attempts + 1):
+                _GATE.note_launch()
+                if await self._refresh_session(url) and renewed():
+                    return True
+                if attempt < attempts:
+                    self._log(f"过挑战第 {attempt} 次没过，顺序再试一次")
+                    await asyncio.sleep(1.5)
+            _GATE.note_failure(key)
+            self._log(
+                f"过挑战 {attempts} 次都没过 → 进入 {float(cfg.refresh_cooldown):.0f}s 冷却，"
+                "冷却期内其它任务不再重复起浏览器"
+            )
+            return False
+
+    async def _refresh_session(self, url: str) -> bool:
+        """起本机浏览器过一次 Cloudflare，拿到 cf_clearance 后写进程缓存 + 落盘。"""
+        if not self._config.browser_fallback:
+            return False
+        self._log(f"Cloudflare 挑战：起浏览器过挑战（{url}）")
+        profile = Path(tempfile.mkdtemp(prefix="fc2ppvdb-"))
+        try:
+
+            def _run() -> dict[str, Any]:
+                return browser_fetch(
+                    url,
+                    profile_dir=profile,
+                    browser_path=self._config.browser_path.strip() or None,
+                    headless=self._config.browser_headless,
+                    proxy=self._config.browser_proxy.strip() or None,
+                    challenge_timeout=self._config.challenge_timeout,
+                    minimize=True,
+                    log_path=self._debug_dir / "chrome.log",
+                    extra_cookies={"mdb_age_gate_confirmed": "1"},
+                )
+
+            result = await asyncio.to_thread(_run)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"过挑战异常：{type(exc).__name__}: {exc}")
+            return False
+        finally:
+            shutil.rmtree(profile, ignore_errors=True)
+
+        for line in result.get("diag") or []:
+            self._log(f"  浏览器诊断 {line}")
+        if result.get("blocked") or not result.get("cookie_header"):
+            self._dump("cloudflare.last.html", result.get("raw_html") or "")
+            self._log("过挑战失败：挑战没过（页面已存 cloudflare.last.html）")
+            return False
+
+        session = {
+            "cookie_header": result["cookie_header"],
+            "user_agent": result.get("user_agent") or _DEFAULT_UA,
+            "ts": time.time(),
+        }
+        self._session = session
+        key = self._session_key()
+        _GATE.publish(key, session)  # 先给进程里其它等待者，再落盘
+        _GATE.note_success(key)
+        self._write_session(session)
+        cookies = (
+            list((result.get("cookies") or {}).keys())
+            if isinstance(result.get("cookies"), dict)
+            else [c.get("name") for c in (result.get("cookies") or [])]
+        )
+        self._log(f"过挑战成功：cookies={cookies}")
+        return True
+
     # ---------- 网络 ----------
 
     async def _get(self, url: str) -> tuple[str | None, str | None]:
@@ -811,8 +1124,30 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
             headers["Cookie"] = cookie
         return headers
 
-    async def _ensure_session(self, url: str, *, failed_cookie: str = "") -> bool:
-        return False  # 任务 6 替换
+    async def check_connectivity(self):
+        """探测站点首页；挑战 / 403 按缺 clearance 跳过，不误报网络失败。"""
+        cls = ConnectivityOutcome
+        if cls is None:
+            return None
+        url = (self._config.base_url or BASE).rstrip("/") + "/"
+        try:
+            text = await self._http.get_html(url, headers=self._headers())
+        except SourceError as exc:  # type: ignore[misc]
+            reason = getattr(exc, "reason", None)
+            status = getattr(exc, "http_status", None)
+            if status == 403:
+                return cls.skipped(
+                    "missing_credential", detail="cf_clearance", url=url,
+                    http_status=status,
+                )
+            return cls.failed(
+                reason or FailureReason.NETWORK, url=url, http_status=status
+            )
+        if _is_challenge(text):
+            return cls.skipped(
+                "missing_credential", detail="cf_clearance", url=url, http_status=200
+            )
+        return cls.ok(url, 200)
 
     def _miss(self, number: str, notes: list[str]):
         detail = "; ".join(notes) if notes else "没有任何可用来源"
@@ -873,3 +1208,579 @@ class Plugin(FilmSourcePlugin):  # type: ignore[misc]
         if not isinstance(config, Fc2DbConfig):
             raise TypeError("unexpected config type")
         return Fc2DbProvider(context, config)
+
+
+# --------------------------------------------------------------------------
+# 下面是内联的、只用标准库实现的 Chrome DevTools Protocol 客户端。
+#
+# 为什么不用 playwright / selenium：打包版 amane（PyInstaller）里装不了这些
+# 第三方包，而 Cloudflare 的挑战**只有真实浏览器能过**（curl_cffi 任何指纹
+# 都是 403，无头 Chrome 也会被识破）。所以只能自己拼 WebSocket 帧驱动本机
+# Chrome。这段代码与 supjav 插件里的那份是同一份实现。
+# --------------------------------------------------------------------------
+
+# ---------- 找浏览器 ----------
+
+_WIN_BROWSERS = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe",
+    r"%LOCALAPPDATA%\Microsoft\Edge\Application\msedge.exe",
+)
+
+_POSIX_BROWSERS = (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/microsoft-edge",
+)
+
+CHALLENGE_MARKERS = (
+    "just a moment",
+    "one moment, please",
+    "少々お待ちください",
+    "请稍候",
+    "cf-chl",
+    "checking your browser",
+    "attention required",
+)
+
+# 无头 Chrome 会自己暴露 navigator.webdriver 等信号，Cloudflare 一眼识破。
+# 这段在新文档执行前注入，抹掉最常见的几个自动化痕迹。
+STEALTH_JS = """
+Object.defineProperty(navigator, 'webdriver', {get: () => false});
+if (!window.chrome) { window.chrome = {}; }
+if (!window.chrome.runtime) { window.chrome.runtime = {}; }
+Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN', 'zh', 'en']});
+Object.defineProperty(navigator, 'plugins', {
+  get: () => [
+    {name: 'PDF Viewer'}, {name: 'Chrome PDF Viewer'},
+    {name: 'Chromium PDF Viewer'}, {name: 'Microsoft Edge PDF Viewer'},
+    {name: 'WebKit built-in PDF'},
+  ],
+});
+if (navigator.permissions && navigator.permissions.query) {
+  const original = navigator.permissions.query.bind(navigator.permissions);
+  navigator.permissions.query = (params) =>
+    params && params.name === 'notifications'
+      ? Promise.resolve({state: Notification.permission})
+      : original(params);
+}
+"""
+
+
+def find_browser(explicit: str | None = None) -> str | None:
+    """定位可用的 Chrome / Edge。``explicit`` 非空时优先。"""
+    if explicit:
+        path = Path(os.path.expandvars(explicit)).expanduser()
+        if path.exists():
+            return str(path)
+    for name in ("chrome", "google-chrome", "chromium", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in (_WIN_BROWSERS if sys.platform == "win32" else _POSIX_BROWSERS):
+        path = Path(os.path.expandvars(candidate))
+        if path.exists():
+            return str(path)
+    return None
+
+
+def looks_blocked(html: str) -> bool:
+    low = (html or "").lower()
+    return any(marker in low for marker in CHALLENGE_MARKERS)
+
+
+# ---------- 最小 WebSocket 客户端 ----------
+
+
+class WSError(RuntimeError):
+    pass
+
+
+class _WebSocket:
+    def __init__(self, url: str, timeout: float = 30.0) -> None:
+        if not url.startswith("ws://"):
+            raise WSError(f"只支持 ws://：{url}")
+        rest = url[5:]
+        hostport, _, path = rest.partition("/")
+        host, _, port = hostport.partition(":")
+        self._sock = socket.create_connection((host, int(port or 80)), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = b""
+        key = base64.b64encode(os.urandom(16)).decode()
+        handshake = (
+            f"GET /{path} HTTP/1.1\r\n"
+            f"Host: {hostport}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self._sock.sendall(handshake.encode())
+        header = b""
+        while b"\r\n\r\n" not in header:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise WSError("握手时连接被关闭")
+            header += chunk
+        head, _, remainder = header.partition(b"\r\n\r\n")
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise WSError(f"握手失败：{head.split(b'\r\n')[0]!r}")
+        self._buf = remainder
+        self._frag_opcode: int | None = None
+        self._frag_data = b""
+
+    # -- 底层读写 --
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise WSError("连接被关闭")
+            self._buf += chunk
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        header = bytearray([0x80 | opcode])
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < (1 << 16):
+            header.append(0x80 | 126)
+            header += struct.pack(">H", length)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", length)
+        header += mask
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout: float | None = None) -> str:
+        if timeout is not None:
+            self._sock.settimeout(timeout)
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if b2 & 0x80 else None
+            payload = self._read_exact(length) if length else b""
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x8:
+                raise WSError("服务端关闭了 WebSocket")
+            if opcode == 0x9:  # ping → pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                if fin:
+                    return payload.decode("utf-8", "replace")
+                self._frag_opcode, self._frag_data = opcode, payload
+                continue
+            if opcode == 0x0 and self._frag_opcode is not None:
+                self._frag_data += payload
+                if fin:
+                    data = self._frag_data
+                    self._frag_opcode, self._frag_data = None, b""
+                    return data.decode("utf-8", "replace")
+                continue
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._sock.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------- CDP 会话 ----------
+
+
+class CDP:
+    def __init__(self, ws_url: str, timeout: float = 30.0) -> None:
+        self._ws = _WebSocket(ws_url, timeout=timeout)
+        self._id = 0
+
+    def call(self, method: str, params: dict | None = None, timeout: float = 30.0) -> dict:
+        """发一条命令并等它的回包（事件顺手丢弃）。"""
+        self._id += 1
+        mid = self._id
+        self._ws.send_text(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while True:
+            left = max(0.5, deadline - time.time())
+            message = json.loads(self._ws.recv_text(timeout=left))
+            if message.get("id") == mid:
+                if "error" in message:
+                    raise WSError(f"{method} 失败：{message['error']}")
+                return message.get("result") or {}
+
+    def evaluate(self, expression: str, timeout: float = 20.0):
+        result = self.call(
+            "Runtime.evaluate",
+            {"expression": expression, "returnByValue": True, "awaitPromise": True},
+            timeout=timeout,
+        )
+        return (result.get("result") or {}).get("value")
+
+    def close(self) -> None:
+        self._ws.close()
+
+
+def _json_get(url: str, method: str = "GET", timeout: float = 10.0):
+    # 本机回环的调试端口必须**绕过代理**：urllib 默认会读 http_proxy 环境变量，
+    # 于是 127.0.0.1:<port> 也被发去代理，表现为「调试接口没有就绪」。
+    opener = build_opener(ProxyHandler({}))
+    request = Request(url, method=method)
+    with opener.open(request, timeout=timeout) as response:  # noqa: S310 - 本机回环
+        return json.loads(response.read().decode("utf-8", "replace") or "{}")
+
+
+class Browser:
+    """临时起一个带独立 profile 的 Chrome，用完关掉。"""
+
+    def __init__(
+        self,
+        profile_dir: str | Path,
+        *,
+        browser_path: str | None = None,
+        headless: bool = True,
+        proxy: str | None = None,
+        extra_args: tuple[str, ...] = (),
+        log_path: str | Path | None = None,
+    ) -> None:
+        self.profile_dir = Path(profile_dir)
+        self.exe = find_browser(browser_path)
+        if not self.exe:
+            raise WSError("找不到 Chrome / Edge，请安装或在设置里指定路径")
+        self.headless = headless
+        self.proxy = proxy
+        self.extra_args = extra_args
+        self.log_path = Path(log_path) if log_path else None
+        self.proc: subprocess.Popen | None = None
+        self.port: int | None = None
+        self._log_handle = subprocess.DEVNULL
+
+    def __enter__(self) -> "Browser":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.stop()
+
+    def start(self) -> "Browser":
+        self.profile_dir.mkdir(parents=True, exist_ok=True)
+        # 上一次崩溃残留的锁会让 Chrome 直接退出，先清掉
+        for stale in ("SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"):
+            try:
+                (self.profile_dir / stale).unlink()
+            except Exception:  # noqa: BLE001
+                pass
+        args = [
+            self.exe,
+            f"--user-data-dir={self.profile_dir}",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-blink-features=AutomationControlled",
+            # 这三条很关键：Chrome 会「省电」地掐掉后台/被遮挡窗口的定时器和
+            # requestAnimationFrame，而 Cloudflare 的挑战页正是靠定时器和 rAF
+            # 跑完的 —— 掐掉就永远停在「请稍候」。从后台进程（比如 amane 服务）
+            # 启动的浏览器窗口更容易被判成后台，所以必须显式关掉这些节流。
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-features=Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion",
+            "--lang=zh-CN",
+        ]
+        if self.headless:
+            args.append("--headless=new")
+            args.append("--disable-gpu")
+        else:
+            args += ["--window-size=1280,800", "--window-position=0,0"]
+        if self.proxy:
+            args.insert(1, f"--proxy-server={self.proxy}")
+        args += list(self.extra_args)
+        args.append("about:blank")
+        if self.log_path:
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log_handle = self.log_path.open("wb")
+            except Exception:  # noqa: BLE001
+                self._log_handle = subprocess.DEVNULL
+        else:
+            self._log_handle = subprocess.DEVNULL
+        creation = 0x08000000 if sys.platform == "win32" else 0
+        try:
+            self.proc = subprocess.Popen(  # noqa: S603
+                args,
+                stdout=self._log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                creationflags=creation,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise WSError(f"启动浏览器失败：{exc}") from exc
+        port_file = self.profile_dir / "DevToolsActivePort"
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if port_file.exists():
+                try:
+                    first = port_file.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+                    if first.strip().isdigit():
+                        self.port = int(first.strip())
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+            if self.proc.poll() is not None:
+                raise WSError(f"浏览器启动即退出（exit={self.proc.returncode}）")
+            time.sleep(0.25)
+        if not self.port:
+            raise WSError("浏览器没写出调试端口（启动超时）")
+        # 等调试接口就绪。真实原因必须带到异常里 —— 早期版本在这里裸吞异常，
+        # 结果一个 NameError / 代理故障都伪装成"调试接口没有就绪"，极难排查。
+        deadline = time.time() + 15
+        last: BaseException | None = None
+        while time.time() < deadline:
+            try:
+                _json_get(f"http://127.0.0.1:{self.port}/json/version", timeout=3)
+                return self
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                time.sleep(0.3)
+        raise WSError(
+            f"调试接口没有就绪（port={self.port}）："
+            f"{type(last).__name__}: {last}" if last else "调试接口没有就绪"
+        )
+
+    def open_tab(self, url: str = "about:blank") -> CDP:
+        base = f"http://127.0.0.1:{self.port}"
+        target = None
+        for method in ("PUT", "GET"):
+            try:
+                target = _json_get(f"{base}/json/new?{url}", method=method, timeout=10)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+        if not target or "webSocketDebuggerUrl" not in target:
+            raise WSError("新建标签页失败")
+        return CDP(target["webSocketDebuggerUrl"])
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=6)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            if self._log_handle not in (subprocess.DEVNULL, None):
+                self._log_handle.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------- 对外主函数 ----------
+
+
+def browser_fetch(
+    url: str,
+    *,
+    profile_dir: str | Path,
+    browser_path: str | None = None,
+    headless: bool = True,
+    proxy: str | None = None,
+    challenge_timeout: float = 45.0,
+    stealth: bool = True,
+    minimize: bool = False,
+    log_path: str | Path | None = None,
+    extra_cookies: dict[str, str] | None = None,
+) -> dict:
+    """用本机浏览器打开 ``url``，等 Cloudflare 过关后取 DOM / cookie / UA。
+
+    返回 ``{"html", "cookies", "cookie_header", "user_agent", "url", "blocked"}``；
+    页面一直停在挑战页则 ``html`` 为 ``None``、``blocked=True``，
+    并在 ``raw_html`` 里给出当时的页面，便于事后判断到底卡在哪。
+    """
+    diag: list[str] = []
+    with Browser(
+        profile_dir,
+        browser_path=browser_path,
+        headless=headless,
+        proxy=proxy,
+        log_path=log_path,
+    ) as browser:
+        diag.append(f"browser={browser.exe} headless={headless} port={browser.port}")
+        cdp = browser.open_tab("about:blank")
+        try:
+            cdp.call("Page.enable", timeout=15)
+            cdp.call("Runtime.enable", timeout=15)
+            for cookie_name, cookie_value in (extra_cookies or {}).items():
+                try:
+                    cdp.call(
+                        "Network.setCookie",
+                        {
+                            "name": cookie_name,
+                            "value": cookie_value,
+                            "domain": ".fc2db.net",
+                            "path": "/",
+                            "secure": True,
+                            "url": "https://fc2db.net/",
+                        },
+                        timeout=10,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    diag.append(f"setCookie {cookie_name} failed: {type(exc).__name__}: {exc}")
+            if minimize:
+                try:
+                    window = cdp.call("Browser.getWindowForTarget", timeout=10)
+                    cdp.call(
+                        "Browser.setWindowBounds",
+                        {"windowId": window["windowId"], "bounds": {"windowState": "minimized"}},
+                        timeout=10,
+                    )
+                    diag.append("window minimized")
+                except Exception as exc:  # noqa: BLE001
+                    diag.append(f"minimize failed: {type(exc).__name__}: {exc}")
+            if stealth:
+                try:
+                    cdp.call(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        {"source": STEALTH_JS},
+                        timeout=10,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            # 让页面以为自己在前台：被遮挡/未聚焦的页面会被 Chrome 掐掉定时器，
+            # Cloudflare 的挑战就跑不完。
+            try:
+                cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                cdp.call("Page.bringToFront", timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            # 无头模式 UA 里带 "HeadlessChrome"，Cloudflare 一眼识破 —— 必须换掉
+            try:
+                raw_ua = cdp.evaluate("navigator.userAgent") or ""
+                clean_ua = raw_ua.replace("HeadlessChrome/", "Chrome/")
+                if clean_ua and clean_ua != raw_ua:
+                    cdp.call(
+                        "Emulation.setUserAgentOverride",
+                        {
+                            "userAgent": clean_ua,
+                            "acceptLanguage": "zh-CN,zh;q=0.9,en;q=0.8",
+                            "platform": "Win32",
+                        },
+                        timeout=15,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
+            html = ""
+            start = time.time()
+            deadline = start + challenge_timeout
+            # t=0 先导航；如果挑战卡住不动，过了一半时间再刷新一次
+            # （有时第一次请求只发 tk 不跳转）。
+            pending: list[tuple[float, str]] = [
+                (0.0, "navigate"),
+                (challenge_timeout * 0.55, "reload"),
+            ]
+            while time.time() < deadline:
+                elapsed = time.time() - start
+                while pending and elapsed >= pending[0][0]:
+                    _, action = pending.pop(0)
+                    try:
+                        if action == "navigate":
+                            cdp.call("Page.navigate", {"url": url}, timeout=30)
+                        else:
+                            cdp.call("Page.reload", timeout=20)
+                            diag.append("挑战卡住 → 刷新一次")
+                    except Exception as exc:  # noqa: BLE001
+                        diag.append(f"{action} failed: {type(exc).__name__}: {exc}")
+                time.sleep(1.2)
+                try:
+                    state = cdp.evaluate(
+                        "document.readyState + '\\u0000' + document.documentElement.outerHTML.length"
+                    )
+                except Exception:  # noqa: BLE001 - 导航中执行上下文会短暂失效
+                    continue
+                if not state:
+                    continue
+                try:
+                    html = cdp.evaluate("document.documentElement.outerHTML") or ""
+                except Exception:  # noqa: BLE001
+                    continue
+                if html and not looks_blocked(html):
+                    break
+            cookies = []
+            try:
+                raw = cdp.call("Network.getCookies", {"urls": [url]}, timeout=15)
+                cookies = raw.get("cookies") or []
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                ua = cdp.evaluate("navigator.userAgent")
+            except Exception:  # noqa: BLE001
+                ua = None
+            final_url = None
+            try:
+                final_url = cdp.evaluate("location.href")
+            except Exception:  # noqa: BLE001
+                pass
+            if looks_blocked(html or ""):
+                # 失败时把现场信息留下来，省得反复猜
+                for probe_expr, label in (
+                    ("document.title", "title"),
+                    ("document.readyState", "readyState"),
+                    ("String(navigator.webdriver)", "webdriver"),
+                    ("String(navigator.plugins.length)", "plugins"),
+                    ("String(Boolean(window.chrome))", "window.chrome"),
+                    ("String(document.visibilityState)", "visibility"),
+                    ("String(document.scripts.length)", "scripts"),
+                ):
+                    try:
+                        diag.append(f"{label}={cdp.evaluate(probe_expr)}")
+                    except Exception:  # noqa: BLE001
+                        pass
+                diag.append(f"html_len={len(html or '')}")
+        finally:
+            cdp.close()
+    blocked = (not html) or looks_blocked(html)
+    header = "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if c.get("name"))
+    return {
+        "html": None if blocked else html,
+        "blocked": blocked,
+        "cookies": cookies,
+        "cookie_header": header,
+        "user_agent": ua,
+        "url": final_url or url,
+        "raw_html": html,
+        "diag": diag,
+    }
