@@ -158,6 +158,73 @@ _DEFAULT_UA = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
+# FC2 番号 → 数字。容忍 FC2-PPV-3125926 / FC2-3125926 / FC2PPV 3125926
+_FC2_RE = re.compile(r"^FC2(?:[-_\s]?PPV)?[-_\s]*(\d{4,9})$", re.I)
+_SPACE_RE = re.compile(r"\s+")
+
+
+def _digits(number: str) -> str | None:
+    """``FC2-PPV-3125926`` / ``FC2-3125926`` / ``3125926`` → ``"3125926"``。"""
+    raw = (number or "").strip()
+    if not raw:
+        return None
+    m = _FC2_RE.match(raw)
+    if m:
+        return m.group(1)
+    if raw.isdigit() and 4 <= len(raw) <= 9:
+        return raw
+    tail = re.findall(r"\d{4,9}", raw.replace(" ", ""))
+    return tail[-1] if tail else None
+
+
+def _norm_duration(value) -> int | None:
+    """``01:03:21`` → 63；``28:47`` → 28；``90`` → 90；非法 → None。
+
+    fc2db 的时长既有 ``HH:MM:SS`` 也有 ``MM:SS``；两段格式是分:秒，
+    不能当成小时。秒段向上凑整到分，``00:xx`` 这类纯秒数至少记 1 分。
+    """
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    parts = value.strip().split(":")
+    try:
+        if len(parts) == 3:
+            h, m, s = (int(x) for x in parts)
+            return h * 60 + m if h >= 0 and 0 <= m < 60 else None
+        if len(parts) == 2:
+            m, s = (int(x) for x in parts)
+            if m < 0 or not (0 <= s < 60):
+                return None
+            mins = m if m > 0 else (1 if s > 0 else 0)
+            return mins if mins > 0 else None
+        if parts[0].isdigit():
+            n = int(parts[0])
+            return n if n > 0 else None
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _norm_name(text: str) -> str:
+    """别名去重用的归一化：NFKC + 折叠空白 + casefold。"""
+    s = unicodedata.normalize("NFKC", text or "")
+    return _SPACE_RE.sub(" ", s).strip().casefold()
+
+
+def _split_aliases(raw: str) -> list[str]:
+    """``すがわらゆうり / 一ノ瀬かえで`` → 两个名字，保持顺序去重。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"\s*[/／]\s*", raw or ""):
+        name = _SPACE_RE.sub(" ", part).strip()
+        key = _norm_name(name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
 
 # ---------- 配置 ----------
 
