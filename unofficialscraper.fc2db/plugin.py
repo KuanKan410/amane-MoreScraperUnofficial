@@ -226,6 +226,22 @@ def _split_aliases(raw: str) -> list[str]:
     return out
 
 
+_CHALLENGE_MARKERS = (
+    "one moment, please",
+    "少々お待ちください",
+    "just a moment",
+    "checking your browser",
+    "_cf_chl_opt",
+    "cf-chl",
+)
+
+
+def _is_challenge(text: str) -> bool:
+    """页面是不是 Cloudflare 挑战页（HTTP 200 也可能是挑战）。"""
+    low = (text or "")[:8000].lower()
+    return any(marker in low for marker in _CHALLENGE_MARKERS)
+
+
 # ---------- 纯函数：文本 / 作品页解析 ----------
 
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
@@ -400,6 +416,17 @@ def extract_work_fields(html: str) -> dict:
         "actresses": actresses,
         "cover": cover,
     }
+
+
+def _metadata_field_names() -> set[str]:
+    """宿主 MediaMetadata 认得的字段名；拿不到就返回空集（不过滤）。"""
+    try:
+        fields = getattr(MediaMetadata, "model_fields", None)
+        if callable(fields) or fields is None:
+            fields = getattr(MediaMetadata, "__fields__", {})
+        return set(fields.keys())
+    except Exception:  # noqa: BLE001
+        return set()
 
 
 _ALIAS_RE = re.compile(r"別名義\s*[：:]\s*([^<]+)")
@@ -595,9 +622,228 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
         self._data_dir = Path(context.data_dir)
         self._debug_dir = self._data_dir / "debug"
         self._session: dict[str, object] = {}
+        self._alias_cache = AliasCache(
+            self._data_dir / "actor_aliases.json",
+            ttl_days=float(config.alias_cache_ttl_days),
+        )
+
+    # ---------- 主流程 ----------
 
     async def fetch(self, query, options=None):
-        return None  # 任务 5 替换
+        number = (getattr(query, "number", "") or "").strip()
+        digits = _digits(number)
+        if not digits:
+            self._log(f"番号解析不出 FC2 数字：{number!r}")
+            return self._miss(number, ["番号解析不出 FC2 数字"])
+        canonical = digits.lstrip("0") or digits
+        base = (self._config.base_url or BASE).rstrip("/")
+        url = f"{base}/work/{canonical}/"
+        self._log(f"=== 开始 {number} digits={canonical} → {url}")
+
+        html, err = await self._get(url)
+        if err:
+            return self._miss(number, [err])
+        if not html:
+            return self._miss(number, ["空响应"])
+        if _is_challenge(html):
+            self._log("撞到 Cloudflare 挑战页 → 申请会话")
+            if not await self._ensure_session(url):
+                return self._miss(number, ["Cloudflare 挑战没过"])
+            html, err = await self._get(url)
+            if err:
+                return self._miss(number, [err])
+            if not html or _is_challenge(html):
+                return self._miss(number, ["过挑战后仍是挑战页"])
+
+        data = extract_work_fields(html)
+        if not data["title"]:
+            return self._miss(number, ["详情页没有标题（站点可能改版 / 未收录）"])
+        if self._config.verify_number:
+            page_number = (data["number"] or "").lstrip("0")
+            if page_number and page_number != canonical:
+                return self._miss(
+                    number, [f"详情页番号不符：页面 {data['number']} ≠ 目标 {canonical}"]
+                )
+
+        actresses = data["actresses"] if self._config.include_actresses else []
+        actor_names = await self._collect_actors(actresses)
+        if self._config.debug_save_pages:
+            self._dump(f"work_{canonical}.html", html)
+        return self._build_meta(number, canonical, url, data, actor_names)
+
+    async def _collect_actors(self, actresses: list[dict]) -> list[str]:
+        """主名 + 每个女优的别名；顺序为主名在前、其别名随后。"""
+        names: list[str] = []
+        seen: set[str] = set()
+
+        def add(name: str) -> None:
+            key = _norm_name(name)
+            if not key or key in seen:
+                return
+            seen.add(key)
+            names.append(name)
+
+        limit = int(self._config.max_alias_lookups)
+        for index, actress in enumerate(actresses):
+            add(str(actress.get("name") or ""))
+            if not self._config.include_aliases:
+                continue
+            if limit and index >= limit:
+                continue
+            aliases = await self._fetch_aliases(str(actress.get("id") or ""))
+            cap = int(self._config.max_aliases)
+            if cap:
+                aliases = aliases[:cap]
+            for alias in aliases:
+                add(alias)
+        return names
+
+    async def _fetch_aliases(self, actress_id: str) -> list[str]:
+        if not actress_id:
+            return []
+        cached = self._alias_cache.get(actress_id)
+        if cached is not None:
+            return cached
+        base = (self._config.base_url or BASE).rstrip("/")
+        url = f"{base}/actress/{actress_id}/"
+        html, err = await self._get(url)
+        if err or not html:
+            return []
+        if _is_challenge(html):
+            self._log(f"女优 {actress_id} 页撞挑战 → 申请会话")
+            if not await self._ensure_session(url):
+                return []
+            html, err = await self._get(url)
+            if err or not html or _is_challenge(html):
+                return []
+        aliases = extract_aliases(html)
+        if self._config.debug_save_pages:
+            self._dump(f"actress_{actress_id}.html", html)
+        self._alias_cache.put(actress_id, aliases)
+        return aliases
+
+    def _build_meta(self, number, canonical, url, data, actor_names):
+        tags = list(data.get("tags") or []) if self._config.include_tags else []
+        studio = data.get("studio")
+        if self._config.drop_seller_same_tag and studio:
+            seller_key = _norm_name(studio)
+            tags = [t for t in tags if _norm_name(t) != seller_key]
+        if self._config.max_tags:
+            tags = tags[: int(self._config.max_tags)]
+
+        kwargs: dict[str, object] = {
+            "number": number,
+            "title": data["title"],
+            "tags": tags,
+            "source_url": url,
+            "external_id": canonical,
+        }
+        for key in ("release", "runtime", "studio"):
+            if data.get(key):
+                kwargs[key] = data[key]
+        if self._config.include_cover and data.get("cover"):
+            kwargs["poster_urls"] = [data["cover"]]
+            kwargs["thumb_urls"] = [data["cover"]]
+        if actor_names:
+            kwargs["actors"] = [
+                {"name": name, "gender": "female"} for name in actor_names
+            ]
+        allowed = _metadata_field_names()
+        if allowed:
+            kwargs = {k: v for k, v in kwargs.items() if k in allowed}
+        self._log(
+            "组装完成: " + ", ".join(f"{k}={str(v)[:60]}" for k, v in kwargs.items())
+        )
+        try:
+            return MediaMetadata(**kwargs)  # type: ignore[misc]
+        except (TypeError, ValueError):
+            if "actors" in kwargs:
+                kwargs["actors"] = list(actor_names)
+                return MediaMetadata(**kwargs)  # type: ignore[misc]
+            raise
+
+    # ---------- 网络 ----------
+
+    async def _get(self, url: str) -> tuple[str | None, str | None]:
+        attempts = max(0, int(self._config.retries)) + 1
+        delay = float(self._config.request_retry_delay)
+        last_err = "未知错误"
+        for i in range(1, attempts + 1):
+            if self._config.rate_limit > 0:
+                await asyncio.sleep(float(self._config.rate_limit))
+            try:
+                text = await self._http.get_html(url, headers=self._headers())
+                if text:
+                    return text, None
+                last_err = "空响应"
+            except SourceError as exc:  # type: ignore[misc]
+                status = getattr(exc, "http_status", None)
+                reason = getattr(getattr(exc, "reason", None), "value", str(exc))
+                if status in (404, 410):
+                    return None, f"HTTP {status}：站点未收录 {url}"
+                last_err = f"HTTP {status or '-'} {reason}"
+            except Exception as exc:  # noqa: BLE001
+                last_err = f"{type(exc).__name__}: {exc}"
+            if i < attempts:
+                self._log(
+                    f"抓取失败（{last_err}），{delay:.1f}s 后重试（{i}/{attempts - 1}）"
+                )
+                await asyncio.sleep(delay)
+                delay += float(self._config.request_retry_delay)
+        return None, last_err
+
+    def _headers(self) -> dict[str, str]:
+        ua = (
+            self._config.user_agent.strip()
+            or str(self._session.get("user_agent") or "")
+            or _DEFAULT_UA
+        )
+        headers = {
+            "User-Agent": ua,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "ja,en;q=0.9",
+        }
+        cookie = (
+            str(self._session.get("cookie_header") or "")
+            or self._config.cookie.strip()
+        ).strip()
+        if cookie:
+            headers["Cookie"] = cookie
+        return headers
+
+    async def _ensure_session(self, url: str, *, failed_cookie: str = "") -> bool:
+        return False  # 任务 6 替换
+
+    def _miss(self, number: str, notes: list[str]):
+        detail = "; ".join(notes) if notes else "没有任何可用来源"
+        self._log(f"未命中 {number}：{detail}")
+        if self._config.report_misses:
+            raise SourceError(  # type: ignore[misc]
+                FailureReason.NO_USABLE_METADATA, detail=f"fc2db: {detail}"
+            )
+        return None
+
+    # ---------- 诊断 ----------
+
+    def _log(self, line: str) -> None:
+        if not self._config.debug_dump:
+            return
+        try:
+            self._debug_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with (self._debug_dir / "debug.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] {line}\n")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _dump(self, name: str, text: str) -> None:
+        if not self._config.debug_save_pages:
+            return
+        try:
+            self._debug_dir.mkdir(parents=True, exist_ok=True)
+            (self._debug_dir / name).write_text(text or "", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------- 插件入口 ----------
