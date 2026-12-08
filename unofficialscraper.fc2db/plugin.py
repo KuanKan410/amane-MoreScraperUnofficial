@@ -1082,6 +1082,7 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
                     headless=self._config.browser_headless,
                     proxy=self._config.browser_proxy.strip() or None,
                     challenge_timeout=self._config.challenge_timeout,
+                    stealth=False,
                     minimize=True,
                     log_path=self._debug_dir / "chrome.log",
                     extra_cookies={"mdb_age_gate_confirmed": "1"},
