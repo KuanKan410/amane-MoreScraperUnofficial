@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.request import ProxyHandler, Request, build_opener
 
-from parsel import Selector
 from pydantic import BaseModel, ConfigDict, Field
 
 # --------------------------------------------------------------------------
@@ -77,7 +76,10 @@ def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
 
 _API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
 
-# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 只能返回 None，
+# 由宿主拿 descriptor.urls 去探——宿主自带的正文分类器会把本站页面里的 i18n 词条
+# "Age Verification" 当成年龄验证拦截页（HTTP 200 也判 AGE_VERIFICATION），
+# 所以只要宿主支持，本插件必须自己声明探测结论，绝不让它走那条兜底。
 ConnectivityOutcome = _API.get("ConnectivityOutcome")
 
 
@@ -157,26 +159,6 @@ def _article(html: str) -> dict | None:
     art = props.get("article")
     return art if isinstance(art, dict) else None
 
-
-def _logged_in(html: str) -> bool | None:
-    """从 data-page 里读登录态。
-
-    - True：`props.auth.user` 为真（已登录）
-    - False：`props.auth.user` 为 null（未登录，典型登录墙页）
-    - None：页面连 data-page 都没有（纯 404 / 非 Inertia 页），无法就地判定。
-    """
-    dp = _data_page(html)
-    if not isinstance(dp, dict):
-        return None
-    props = dp.get("props")
-    if not isinstance(props, dict):
-        return None
-    auth = props.get("auth")
-    if not isinstance(auth, dict):
-        return None
-    user = auth.get("user")
-    return bool(user)
-
 # --------------------------------------------------------------------------
 # 小工具
 # --------------------------------------------------------------------------
@@ -220,9 +202,12 @@ def _urllib_get_text(url: str, *, cookies: dict | None = None,
                      headers: dict | None = None, timeout: float = 30.0) -> str:
     """自给自足的 urllib GET，绕开 amane 的 WebClient。
 
-    amane 的 WebClient（curl_cffi 的 TLS 指纹）会被 fc2cmadb 误判成年龄验证，请求前就抛
-    AGE_VERIFICATION，导致公开条目（4867210 这类本可快路径拿到的）也进不去。urllib 用
-    系统 TLS（不伪装指纹）能稳定拿到本站正文，故 amane WebClient 误判时回退到这里。
+    宿主的 ``classify_block`` 只要正文里出现 ``"age verification"``（大小写不敏感）
+    就判 AGE_VERIFICATION，而 fc2cmadb 每一页的 JS 语言包里都带着词条
+    ``"Age Verification"``。所以宿主无论拿到 200 还是 403 等错误状态，只要正文是
+    本站页面就会被误判成年龄验证拦截，公开条目（4867210 这类本可快路径拿到的）
+    也进不去。urllib 用系统 TLS（不伪装指纹）能稳定拿到本站正文，故 amane
+    WebClient 误判时回退到这里。
     """
     import urllib.request as _ureq
     import urllib.error as _uerr
@@ -611,8 +596,16 @@ class Fc2CmDbProvider(FilmSourceProvider):  # type: ignore[misc]
                 headers=self._headers())
 
     async def check_connectivity(self):
-        """探测站根登录态；缺 session 时报 skipped，而不是网络失败。
+        """探测站根，判断「此刻能否访问本站」。
 
+        结论必须与刮削路径同源：走 ``_get_html``（带 urllib 回退），不让宿主用
+        ``probe_get`` 兜底——宿主自带的正文分类器会把本站每页都携带的 i18n 词条
+        ``"Age Verification"`` 当成年龄验证拦截页，连 HTTP 200 也判
+        ``age_verification``（issue #4 的「不可访问 · 年龄验证拦截」正是这条路径）。
+
+        本站根页匿名可达，公开条目（4867210 这类）也能不登录直接刮，所以拿到
+        非 ``Auth/*`` 的 Inertia ``data-page`` 就报 ok；落到登录页（登录墙）时报
+        缺凭据，连 data-page 都拿不到则按站点响应异常报失败。
         不用 HttpClient.check()：它会把来源永久写进 _browser_required，
         之后所有 get_html 都改走宿主渲染。
         """
@@ -620,22 +613,25 @@ class Fc2CmDbProvider(FilmSourceProvider):  # type: ignore[misc]
         if cls is None:
             return None
         self._populate_session()
-        if not self._cookie_dict():
-            return cls.skipped("missing_credential", "session")
         url = (self._cfg.base_url or BASE_URL).rstrip("/") + "/"
         try:
-            text = await self._http.web_client.get_text(
-                url, headers=self._headers(), cookies=self._cookie_dict()
-            )
+            text = await self._get_html(url)
         except SourceError as exc:  # type: ignore[misc]
             reason = getattr(exc, "reason", None)
             status = getattr(exc, "http_status", None)
             if reason == FailureReason.LOGIN_REQUIRED:
                 return cls.skipped("missing_credential", "session")
             return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
-        if _logged_in(text) is False:
-            return cls.skipped("missing_credential", "session")
-        return cls.ok(url, 200)
+        dp = _data_page(text)
+        if dp is not None:
+            # 登录页本身也是 Inertia 页面（component=Auth/Login），不能只看有没有
+            # data-page；命中 Auth/* 说明被送到了登录墙，而不是可用的站根。
+            if str(dp.get("component") or "").startswith("Auth/"):
+                return cls.skipped("missing_credential", "session")
+            return cls.ok(url, 200)
+        # 连 data-page 都没有：不是本站正常页面（维护页 / 非 Inertia 错误页 / 空响应），
+        # 按站点响应异常报失败，不要拿「缺凭据」掩盖真实故障。
+        return cls.failed(FailureReason.NO_USABLE_METADATA, url=url, http_status=200)
 
     async def _fetch_actresses(self, url: str, version: str | None) -> list[dict[str, str]]:
         """用 Inertia deferred 部分请求拿女优列表（props.actresses）。
@@ -883,7 +879,7 @@ class Plugin(FilmSourcePlugin):  # type: ignore[misc]
     @classmethod
     def descriptor(cls):
         return SourceDescriptor(  # type: ignore[misc]
-            id="unofficialscraper.fc2cmadb", name="FC2CMADB (fc2cmadb.com)", version="0.1.1",
+            id="unofficialscraper.fc2cmadb", name="FC2CMADB (fc2cmadb.com)", version="0.1.2",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             content_types=frozenset({"fc2"}),
             urls=(BASE_URL,), rate_limit=1.0,
