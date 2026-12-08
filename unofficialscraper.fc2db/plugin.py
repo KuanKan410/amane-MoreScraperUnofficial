@@ -757,23 +757,34 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
         self._log(f"=== 开始 {number} digits={canonical} → {url}")
 
         html, err = await self._get(url)
-        if err and "403" in err:
-            self._log("HTTP 403：按缺 cf_clearance 处理 → 申请会话")
-            if await self._ensure_session(url):
-                html, err = await self._get(url)
         if err:
-            return self._miss(number, [err])
+            sent_cookie = self._cookie_header()
+            if "403" in err and await self._ensure_session(
+                url, failed_cookie=sent_cookie
+            ):
+                html, err = await self._get(url)
+            if err:
+                return self._error(number, err)
         if not html:
             return self._miss(number, ["空响应"])
         if _is_challenge(html) or _is_age_gate(html):
             self._log("撞到 Cloudflare 挑战页 → 申请会话")
-            if not await self._ensure_session(url):
-                return self._miss(number, ["Cloudflare 挑战没过"])
+            sent_cookie = self._cookie_header()
+            if not await self._ensure_session(url, failed_cookie=sent_cookie):
+                return self._fail(
+                    number,
+                    FailureReason.CLOUDFLARE_CHALLENGE,
+                    "Cloudflare 挑战没过",
+                )
             html, err = await self._get(url)
             if err:
-                return self._miss(number, [err])
+                return self._error(number, err)
             if not html or _is_challenge(html) or _is_age_gate(html):
-                return self._miss(number, ["过挑战后仍是挑战页"])
+                return self._fail(
+                    number,
+                    FailureReason.CLOUDFLARE_CHALLENGE,
+                    "过挑战后仍是挑战页",
+                )
 
         data = extract_work_fields(html)
         if not data["title"]:
@@ -832,13 +843,15 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
         url = f"{base}/actress/{actress_id}/"
         html, err = await self._get(url)
         if err and "403" in err:
-            if await self._ensure_session(url):
+            sent_cookie = self._cookie_header()
+            if await self._ensure_session(url, failed_cookie=sent_cookie):
                 html, err = await self._get(url)
         if err or not html:
             return []
         if _is_challenge(html) or _is_age_gate(html):
             self._log(f"女优 {actress_id} 页撞挑战 → 申请会话")
-            if not await self._ensure_session(url):
+            sent_cookie = self._cookie_header()
+            if not await self._ensure_session(url, failed_cookie=sent_cookie):
                 return []
             html, err = await self._get(url)
             if err or not html or _is_challenge(html) or _is_age_gate(html):
@@ -1179,11 +1192,36 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
             return cls.failed(
                 reason or FailureReason.NETWORK, url=url, http_status=status
             )
+        except Exception as exc:  # noqa: BLE001 - 底层可能直接抛 TimeoutError/OSError
+            return cls.failed(
+                FailureReason.NETWORK,
+                url=url,
+                detail=f"{type(exc).__name__}: {exc}",
+            )
         if _is_challenge(text) or _is_age_gate(text):
             return cls.skipped(
                 "missing_credential", detail="cf_clearance", url=url, http_status=200
             )
         return cls.ok(url, 200)
+
+    def _error(self, number: str, err: str):
+        """把 `_get` 的错误串归类：404/410 算未收录，挑战算挑战，其余算网络。"""
+        if "404" in err or "410" in err:
+            return self._miss(number, [err])
+        if "403" in err:
+            return self._fail(
+                number, FailureReason.CLOUDFLARE_CHALLENGE, f"HTTP 403：{err}"
+            )
+        reason = (
+            FailureReason.HTTP_ERROR
+            if err.startswith("HTTP ")
+            else FailureReason.NETWORK
+        )
+        return self._fail(number, reason, err)
+
+    def _fail(self, number: str, reason, detail: str):
+        self._log(f"来源失败 {number}：{detail}")
+        raise SourceError(reason, detail=f"fc2db: {detail}")  # type: ignore[misc]
 
     def _miss(self, number: str, notes: list[str]):
         detail = "; ".join(notes) if notes else "没有任何可用来源"
