@@ -13,6 +13,7 @@ Amane 媒体库的非官方补充元数据源插件合集。基于 Amane 官方�
 | `unofficialscraper.fc2cmadb` | 0.1.2 | `fc2` | fc2cmadb.com | FC2 无码破解库。需本机浏览器登录一次（会话复用）；对「登录才可见」的条目标返回 404，插件撞 404 自动回落已登录浏览器兜底 |
 | `unofficialscraper.fd2ppv` | 0.1.0 | `fc2` | fd2ppv.cc | FC2 元数据，含剧照墙（`extrafanart`）。详情页在 Cloudflare 挑战后，撞挑战自动起浏览器兜底 |
 | `unofficialscraper.iafd` | 0.1.1 | `western` | iafd.com | 欧美电影元数据（标题搜索，纯 HTTP）。片名/发行日/时长/片商/导演/演员；无封面字段 |
+| `unofficialscraper.fc2db` | 0.1.0 | `fc2` | fc2db.net | FC2 元数据。按番号直取作品页；女优「別名義」一并写入 actors；撞 Cloudflare 挑战自动起浏览器 |
 
 ## 各插件文档
 
@@ -27,6 +28,7 @@ Amane 媒体库的非官方补充元数据源插件合集。基于 Amane 官方�
 | `unofficialscraper.fc2cmadb` | [unofficialscraper.fc2cmadb/README.md](unofficialscraper.fc2cmadb/README.md) |
 | `unofficialscraper.fd2ppv` | [unofficialscraper.fd2ppv/README.md](unofficialscraper.fd2ppv/README.md) |
 | `unofficialscraper.iafd` | [unofficialscraper.iafd/README.md](unofficialscraper.iafd/README.md) |
+| `unofficialscraper.fc2db` | [unofficialscraper.fc2db/README.md](unofficialscraper.fc2db/README.md) |
 
 ## 安装方式
 
