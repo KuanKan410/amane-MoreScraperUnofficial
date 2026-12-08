@@ -1,0 +1,323 @@
+"""fc2db.net —— FC2 元数据源（按番号直取作品页，含女优「別名義」）。
+
+站点：https://fc2db.net
+路由：``/work/<FC2 数字>/`` 作品页；``/actress/<id>/`` 女优页。
+反爬：HTTP 快路径 + 内联 CDP 浏览器过 Cloudflare（复用 fc2ppvdb 的实现）。
+形态：WordPress 服务端渲染，作品页带 ``VideoObject`` JSON-LD。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import html as _html
+import importlib
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+# ---- 宿主 SDK 握手 ----
+
+# 不能直接 ``from amane.plugin import ...``：宿主判定插件是否合法时用的是
+# ``amane.plugins.api.FilmSourcePlugin`` 这个具体对象，而 ``amane.plugin`` 只是
+# 再导出壳；打包版（PyInstaller）下两条路径可能解析到不同的类对象，
+# ``issubclass()`` 为假，宿主报 "plugin.py must define a FilmSourcePlugin ...
+# subclass named Plugin"——即便插件代码完全正确。
+# 解法与 supjav / fc2ppvdb / javarchive 插件一致：按优先级走
+# ``importlib.import_module``，优先命中宿主自己在用的模块。
+
+_SDK_API_NAMES = (
+    "FailureReason",
+    "FetchOptions",
+    "FilmSourcePlugin",
+    "FilmSourceProvider",
+    "MediaMetadata",
+    "PluginContext",
+    "RequestError",
+    "SearchQuery",
+    "SourceCapability",
+    "SourceDescriptor",
+    "SourceError",
+    "WebClient",
+)
+
+# (模块, 该模块负责提供的名字) —— 顺序即优先级
+_API_PLAN = (
+    ("amane.plugins.api", (
+        "FilmSourcePlugin", "FilmSourceProvider", "PluginContext", "ConnectivityOutcome")),
+    ("amane.plugins.models", ("SourceCapability", "SourceDescriptor")),
+    ("amane.net.errors", ("FailureReason", "SourceError", "RequestError")),
+    ("amane.net.http", ("WebClient",)),
+    ("amane.crawlers.models", ("MediaMetadata", "SearchQuery", "FetchOptions")),
+    ("amane.plugin", (*_SDK_API_NAMES, "ConnectivityOutcome")),  # 兜底：作者 SDK 壳
+)
+
+
+def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
+    """按优先级把插件 API 凑齐，返回 (名字 -> 对象, 诊断行, 缺失的名字)。"""
+    found: dict[str, object] = {}
+    notes: list[str] = []
+    for module_name, provided in _API_PLAN:
+        try:
+            module = importlib.import_module(module_name)
+        except BaseException as exc:  # 任何一种失败都只记一笔，继续尝试后面的模块
+            notes.append(f"[x] {module_name}: {type(exc).__name__}: {exc}")
+            continue
+        notes.append(f"[v] {module_name}: {getattr(module, '__file__', '?')}")
+        for name in provided:
+            if name in found or not hasattr(module, name):
+                continue
+            found[name] = getattr(module, name)
+    missing = [name for name in _SDK_API_NAMES if name not in found]
+    return found, notes, missing
+
+
+_API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
+
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+ConnectivityOutcome = _API.get("ConnectivityOutcome")
+
+
+def _write_import_report() -> None:
+    """把导入实况写进插件目录，便于核对基类身份；任何异常都不允许影响加载。"""
+    try:
+        canonical: object | None = None
+        try:
+            canonical = importlib.import_module("amane.plugins.api").FilmSourcePlugin
+        except BaseException:
+            pass
+        base = _API.get("FilmSourcePlugin")
+        lines = [
+            "# amane 插件导入实况（排查加载失败时先看这个文件）",
+            f"插件文件 : {__file__}",
+            f"Python   : {sys.version.split()[0]}",
+            f"frozen   : {getattr(sys, 'frozen', None)}",
+            f"执行文件 : {getattr(sys, 'executable', '?')}",
+            f"amane    : {getattr(sys.modules.get('amane'), '__file__', '未导入')}",
+            "",
+            "## 候选模块导入结果",
+            *_IMPORT_NOTES,
+            "",
+            "## 基类身份",
+            f"本插件用的 FilmSourcePlugin   = {base!r}",
+            f"宿主 manager 比对用的那个     = {canonical!r}",
+            f"两者是同一对象                = {base is canonical}",
+            "",
+            "## 缺失的名字",
+            "（无）" if not _MISSING_API else ", ".join(_MISSING_API),
+        ]
+        Path(__file__).with_name("import-report.txt").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+    except BaseException:
+        pass
+
+
+_write_import_report()
+
+if _MISSING_API:  # pragma: no cover - 只有宿主 API 与插件不兼容时才会走到
+    raise ImportError(
+        "amane 插件 API 不完整，缺少: "
+        + ", ".join(_MISSING_API)
+        + "；诊断: "
+        + " | ".join(_IMPORT_NOTES)
+    )
+
+FailureReason = _API["FailureReason"]
+FetchOptions = _API["FetchOptions"]
+FilmSourcePlugin = _API["FilmSourcePlugin"]
+FilmSourceProvider = _API["FilmSourceProvider"]
+MediaMetadata = _API["MediaMetadata"]
+PluginContext = _API["PluginContext"]
+RequestError = _API["RequestError"]
+SearchQuery = _API["SearchQuery"]
+SourceCapability = _API["SourceCapability"]
+SourceDescriptor = _API["SourceDescriptor"]
+SourceError = _API["SourceError"]
+WebClient = _API["WebClient"]
+
+
+# ---------- 站点常量 ----------
+
+BASE = "https://fc2db.net"
+
+_DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+# ---------- 配置 ----------
+
+class Fc2DbConfig(BaseModel):  # type: ignore[misc]
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str = Field(
+        default=BASE, title="站点地址",
+        description="fc2db.net 基址；换镜像/代理前缀时改这里。",
+    )
+    include_cover: bool = Field(
+        default=True, title="抓封面",
+        description="写入 poster_urls / thumb_urls。",
+    )
+    include_tags: bool = Field(
+        default=True, title="抓标签",
+        description="把 /work-tags/ 链接文本写进 tags。",
+    )
+    include_actresses: bool = Field(
+        default=True, title="抓女优",
+        description="把出演女优写进 actors。",
+    )
+    include_aliases: bool = Field(
+        default=True, title="抓别名",
+        description="抓女优页「別名義」并追加到 actors；关闭可省每女优一次请求。",
+    )
+    max_aliases: int = Field(
+        default=20, title="别名上限",
+        description="单个女优最多保留的别名数，0 = 不限。",
+    )
+    max_alias_lookups: int = Field(
+        default=5, title="别名页请求上限",
+        description="每条作品最多抓几个女优页，0 = 不限。合集作品调小可省请求。",
+    )
+    alias_cache_ttl_days: float = Field(
+        default=30.0, title="别名缓存有效期(天)",
+        description="女优 id → 别名列表的本地缓存时长。",
+    )
+    drop_seller_same_tag: bool = Field(
+        default=True, title="去掉与片商同名的标签",
+        description="本站会把片商名也塞进标签，开启则剔除。",
+    )
+    max_tags: int = Field(
+        default=30, title="标签数量上限",
+        description="0 = 不限。",
+    )
+    verify_number: bool = Field(
+        default=True, title="校验番号",
+        description="确认页面商品 ID 与请求数字一致（忽略前导零），防止错配。",
+    )
+    retries: int = Field(
+        default=3, title="重试次数",
+        description="普通请求失败后的最大尝试次数。",
+    )
+    rate_limit: float = Field(
+        default=1.0, title="请求间隔(秒)",
+        description="每次请求前的 sleep 间隔，避免触发限速。",
+    )
+    request_retry_delay: float = Field(
+        default=1.5, title="重试间隔(秒)",
+        description="重试起始间隔，逐次递增。",
+    )
+    browser_fallback: bool = Field(
+        default=True, title="撞挑战时启动浏览器",
+        description="站点挂 Cloudflare 挑战，纯 HTTP 过不去。开启后自动拉起本机 Chrome 拿 cf_clearance。",
+    )
+    browser_path: str = Field(
+        default="", title="浏览器路径",
+        description="留空则自动找本机 Chrome / Edge。",
+    )
+    browser_headless: bool = Field(
+        default=False, title="无头模式",
+        description="无头 Chrome 会被 Cloudflare 识破，默认关闭。",
+    )
+    browser_singleton: bool = Field(
+        default=True, title="批量时只起一个浏览器",
+        description="同一时刻只允许一个任务去启动浏览器过挑战，其余等待并复用结果。",
+    )
+    browser_attempts: int = Field(
+        default=2, title="过挑战尝试次数",
+        description="一次放行内最多顺序尝试几次过挑战。",
+    )
+    refresh_cooldown: float = Field(
+        default=20.0, title="过挑战失败冷却(秒)",
+        description="全部尝试失败后，这段时间内其它任务不再重复启动浏览器。",
+    )
+    browser_proxy: str = Field(
+        default="", title="浏览器代理",
+        description="留空则跟随 amane 的网络设置。",
+    )
+    challenge_timeout: float = Field(
+        default=45.0, title="过挑战超时(秒)",
+        description="等待 Cloudflare 挑战通过的最长时间。",
+    )
+    session_ttl: float = Field(
+        default=1500.0, title="会话有效期(秒)",
+        description="cf_clearance 的复用时长。过期才会再次启动浏览器。",
+    )
+    cookie: str = Field(
+        default="", title="手动 cookie",
+        description="可选。整条 Cookie 头，作为会话种子；留空则自动获取。",
+    )
+    user_agent: str = Field(
+        default="", title="User-Agent",
+        description="留空则用会话里保存的 UA。cf_clearance 与 UA 绑定，手动改会让 cookie 失效。",
+    )
+    debug_dump: bool = Field(
+        default=True, title="写调试日志",
+        description="在插件数据目录 debug/debug.log 记录每一步。",
+    )
+    debug_save_pages: bool = Field(
+        default=True, title="保存抓到的页面",
+        description="把页面原文存到 debug/ 下，便于事后核对选择器。",
+    )
+    report_misses: bool = Field(
+        default=True, title="报告未命中原因",
+        description="站点确实没有该番号时抛出原因，而不是静默返回空。",
+    )
+
+
+# ---------- Provider ----------
+
+class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
+    """按番号直接拼作品页 URL，解析 JSON-LD / HTML 取元数据。"""
+
+    def __init__(self, context, config: Fc2DbConfig) -> None:
+        self._http = context.http_client
+        self._config = config
+        self._data_dir = Path(context.data_dir)
+        self._debug_dir = self._data_dir / "debug"
+        self._session: dict[str, object] = {}
+
+    async def fetch(self, query, options=None):
+        return None  # 任务 5 替换
+
+
+# ---------- 插件入口 ----------
+
+class Plugin(FilmSourcePlugin):  # type: ignore[misc]
+    """放在 ``{数据目录}/plugins/sources/unofficialscraper.fc2db/`` 下的 plugin.py 必须导出此类。"""
+
+    config_model = Fc2DbConfig
+
+    @classmethod
+    def descriptor(cls):
+        return SourceDescriptor(
+            id="unofficialscraper.fc2db",
+            name="FC2DB (fc2db.net)",
+            version="0.1.0",
+            capabilities=frozenset({SourceCapability.FILM_METADATA}),
+            content_types=frozenset({"fc2"}),
+            metadata_fields=frozenset({
+                "title", "release", "runtime", "studio", "tags", "actors",
+                "poster_urls", "thumb_urls", "source_url", "external_id",
+            }),
+            urls=(BASE,),
+            rate_limit=1.0,
+        )
+
+    def build(self, context, config):
+        if not isinstance(config, Fc2DbConfig):
+            raise TypeError("unexpected config type")
+        return Fc2DbProvider(context, config)
