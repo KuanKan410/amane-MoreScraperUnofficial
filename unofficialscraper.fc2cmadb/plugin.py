@@ -46,12 +46,13 @@ _SDK_API_NAMES = (
 )
 
 _API_PLAN = (
-    ("amane.plugins.api", ("FilmSourcePlugin", "FilmSourceProvider", "PluginContext")),
+    ("amane.plugins.api", (
+        "FilmSourcePlugin", "FilmSourceProvider", "PluginContext", "ConnectivityOutcome")),
     ("amane.plugins.models", ("SourceCapability", "SourceDescriptor")),
     ("amane.net.errors", ("FailureReason", "SourceError", "RequestError")),
     ("amane.net.http", ("WebClient",)),
     ("amane.crawlers.models", ("MediaMetadata", "SearchQuery", "FetchOptions")),
-    ("amane.plugin", _SDK_API_NAMES),  # 兜底：作者 SDK 壳
+    ("amane.plugin", (*_SDK_API_NAMES, "ConnectivityOutcome")),  # 兜底：作者 SDK 壳
 )
 
 
@@ -75,6 +76,9 @@ def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
 
 
 _API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
+
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+ConnectivityOutcome = _API.get("ConnectivityOutcome")
 
 
 def _write_import_report() -> None:
@@ -591,15 +595,47 @@ class Fc2CmDbProvider(FilmSourceProvider):  # type: ignore[misc]
         浏览器/报限流，不吞不改。
         """
         try:
-            return await self._http.get_html(
+            # 不用 get_html：它的 AUTO/ALWAYS 兜底会把登录态 cookie 交给宿主
+            # 渲染后端，而 bsk 用 document.cookie 写进用户真实浏览器。登录墙
+            # 由本插件自己的持久化 profile 浏览器处理。
+            return await self._http.web_client.get_text(
                 url, headers=self._headers(), cookies=self._cookie_dict())
         except SourceError as exc:  # type: ignore[misc]
             reason = getattr(exc, "reason", None)
             if reason != FailureReason.AGE_VERIFICATION:
                 raise
             self._log(f"amane WebClient 把 fc2cmadb 误判为年龄验证（{exc}）→ 回退 urllib 直连")
-            return _urllib_get_text(url, cookies=self._cookie_dict(),
-                                    headers=self._headers())
+            # 同步 urllib 不能直接跑在事件循环上：一次超时就能卡住整个宿主。
+            return await asyncio.to_thread(
+                _urllib_get_text, url, cookies=self._cookie_dict(),
+                headers=self._headers())
+
+    async def check_connectivity(self):
+        """探测站根登录态；缺 session 时报 skipped，而不是网络失败。
+
+        不用 HttpClient.check()：它会把来源永久写进 _browser_required，
+        之后所有 get_html 都改走宿主渲染。
+        """
+        cls = ConnectivityOutcome
+        if cls is None:
+            return None
+        self._populate_session()
+        if not self._cookie_dict():
+            return cls.skipped("missing_credential", "session")
+        url = (self._cfg.base_url or BASE_URL).rstrip("/") + "/"
+        try:
+            text = await self._http.web_client.get_text(
+                url, headers=self._headers(), cookies=self._cookie_dict()
+            )
+        except SourceError as exc:  # type: ignore[misc]
+            reason = getattr(exc, "reason", None)
+            status = getattr(exc, "http_status", None)
+            if reason == FailureReason.LOGIN_REQUIRED:
+                return cls.skipped("missing_credential", "session")
+            return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
+        if _logged_in(text) is False:
+            return cls.skipped("missing_credential", "session")
+        return cls.ok(url, 200)
 
     async def _fetch_actresses(self, url: str, version: str | None) -> list[dict[str, str]]:
         """用 Inertia deferred 部分请求拿女优列表（props.actresses）。
@@ -847,7 +883,7 @@ class Plugin(FilmSourcePlugin):  # type: ignore[misc]
     @classmethod
     def descriptor(cls):
         return SourceDescriptor(  # type: ignore[misc]
-            id="unofficialscraper.fc2cmadb", name="FC2CMADB (fc2cmadb.com)", version="0.1.0",
+            id="unofficialscraper.fc2cmadb", name="FC2CMADB (fc2cmadb.com)", version="0.1.1",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             content_types=frozenset({"fc2"}),
             urls=(BASE_URL,), rate_limit=1.0,

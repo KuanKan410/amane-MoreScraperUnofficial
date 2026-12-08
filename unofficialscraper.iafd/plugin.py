@@ -51,12 +51,13 @@ _SDK_API_NAMES = (
 
 # (模块, 该模块负责提供的名字) —— 顺序即优先级
 _API_PLAN = (
-    ("amane.plugins.api", ("FilmSourcePlugin", "FilmSourceProvider", "PluginContext")),
+    ("amane.plugins.api", (
+        "FilmSourcePlugin", "FilmSourceProvider", "PluginContext", "ConnectivityOutcome")),
     ("amane.plugins.models", ("SourceCapability", "SourceDescriptor")),
     ("amane.net.errors", ("FailureReason", "SourceError", "RequestError")),
     ("amane.net.http", ("WebClient",)),
     ("amane.crawlers.models", ("MediaMetadata", "SearchQuery", "FetchOptions")),
-    ("amane.plugin", _SDK_API_NAMES),  # 兜底：作者 SDK 壳
+    ("amane.plugin", (*_SDK_API_NAMES, "ConnectivityOutcome")),  # 兜底：作者 SDK 壳
 )
 
 
@@ -80,6 +81,9 @@ def _load_host_api() -> tuple[dict[str, object], list[str], list[str]]:
 
 
 _API, _IMPORT_NOTES, _MISSING_API = _load_host_api()
+
+# 连通性探测类型。旧版宿主没有这个类时保持 None，check_connectivity 退回宿主默认探测。
+ConnectivityOutcome = _API.get("ConnectivityOutcome")
 
 
 def _write_import_report() -> None:
@@ -451,6 +455,24 @@ class IafdProvider(FilmSourceProvider):
             raise SourceError(FailureReason.NO_USABLE_METADATA, detail=f"iafd: {detail}")
         return None
 
+    async def check_connectivity(self):
+        """探测站点首页；不能走 HttpClient.check()，它会永久切换宿主渲染。"""
+        cls = ConnectivityOutcome
+        if cls is None:
+            return None
+        url = (self._config.base_url or BASE).rstrip("/") + "/"
+        try:
+            text = await self._http.web_client.get_text(url, headers=self._headers())
+        except SourceError as exc:  # type: ignore[misc]
+            reason = getattr(exc, "reason", None)
+            status = getattr(exc, "http_status", None)
+            return cls.failed(reason or FailureReason.NETWORK, url=url, http_status=status)
+        if self._is_challenge(text):
+            return cls.failed(
+                FailureReason.CLOUDFLARE_CHALLENGE, url=url, http_status=200
+            )
+        return cls.ok(url, 200)
+
     # ---------- 网络 ----------
 
     async def _get(self, url: str) -> tuple[str | None, str | None]:
@@ -529,7 +551,7 @@ class Plugin(FilmSourcePlugin):
         return SourceDescriptor(
             id="unofficialscraper.iafd",
             name="iafd.com (欧美电影元数据)",
-            version="0.1.1",
+            version="0.1.2",
             capabilities=frozenset({SourceCapability.FILM_METADATA}),
             content_types=frozenset({"western"}),
             metadata_fields=frozenset(
