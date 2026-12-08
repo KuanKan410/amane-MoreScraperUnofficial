@@ -1078,6 +1078,7 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
     # ---------- 网络 ----------
 
     async def _get(self, url: str) -> tuple[str | None, str | None]:
+        self._populate_session()
         attempts = max(0, int(self._config.retries)) + 1
         delay = float(self._config.request_retry_delay)
         last_err = "未知错误"
