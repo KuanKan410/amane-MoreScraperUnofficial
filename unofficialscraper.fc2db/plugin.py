@@ -192,7 +192,17 @@ def _norm_duration(value) -> int | None:
         return value if value > 0 else None
     if not isinstance(value, str):
         return None
-    parts = value.strip().split(":")
+    text = value.strip()
+    iso = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", text, re.I)
+    if iso:
+        hours = int(iso.group(1) or 0)
+        minutes = int(iso.group(2) or 0)
+        seconds = int(iso.group(3) or 0)
+        total = hours * 60 + minutes
+        if total == 0 and seconds > 0:
+            total = 1
+        return total or None
+    parts = text.split(":")
     try:
         if len(parts) == 3:
             h, m, s = (int(x) for x in parts)
@@ -271,6 +281,7 @@ _PAGE_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
 _NUMBER_RE = re.compile(r"商品ID\s*</dt>\s*<dd>\s*(\d+)\s*</dd>", re.S | re.I)
 _RELEASE_RE = re.compile(r"販売日\s*</dt>\s*<dd>\s*([^<]+?)\s*</dd>", re.S | re.I)
 _RUNTIME_RE = re.compile(r"収録時間\s*</dt>\s*<dd>\s*([^<]+?)\s*</dd>", re.S | re.I)
+_RUNTIME_TEXT_RE = re.compile(r"収録時間[：:]\s*([0-9]+(?::[0-9]{1,2}){0,2})")
 _SELLER_DD_RE = re.compile(r"作品販売者\s*</dt>\s*<dd[^>]*>(.*?)</dd>", re.S | re.I)
 _SELLER_LINK_RE = re.compile(
     r'<a[^>]+href="[^"]*/seller/[^"]*"[^>]*>(.*?)</a>', re.S | re.I
@@ -401,6 +412,9 @@ def extract_work_fields(html: str) -> dict:
     if not duration:
         um = _RUNTIME_RE.search(text)
         duration = um.group(1) if um else ""
+    if not duration:
+        tm = _RUNTIME_TEXT_RE.search(text)
+        duration = tm.group(1) if tm else ""
     runtime = _norm_duration(duration)
 
     studio = ""
