@@ -402,6 +402,69 @@ def extract_work_fields(html: str) -> dict:
     }
 
 
+_ALIAS_RE = re.compile(r"別名義\s*[：:]\s*([^<]+)")
+
+
+def extract_aliases(html: str) -> list[str]:
+    """从女优页取 ``別名義：`` 后的别名列表；没有则空列表。"""
+    match = _ALIAS_RE.search(html or "")
+    if not match:
+        return []
+    return _split_aliases(_text_of(match.group(1)))
+
+
+class AliasCache:
+    """女优 id → 别名列表的本地缓存，原子写盘，任何文件异常都不外抛。"""
+
+    VERSION = 1
+
+    def __init__(self, path: Path, ttl_days: float) -> None:
+        self._path = Path(path)
+        self._ttl_seconds = max(0.0, float(ttl_days)) * 86400.0
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 文件不存在 / 半截 / 非 JSON
+            return {}
+        if not isinstance(data, dict) or data.get("version") != self.VERSION:
+            return {}
+        entries = data.get("entries")
+        return entries if isinstance(entries, dict) else {}
+
+    def get(self, actress_id: str) -> list[str] | None:
+        entry = self._load().get(str(actress_id))
+        if not isinstance(entry, dict):
+            return None
+        try:
+            ts = float(entry.get("ts", 0))
+        except (TypeError, ValueError):
+            return None
+        if self._ttl_seconds <= 0 or time.time() - ts > self._ttl_seconds:
+            return None
+        aliases = entry.get("aliases")
+        if not isinstance(aliases, list):
+            return None
+        return [x for x in aliases if isinstance(x, str)]
+
+    def put(self, actress_id: str, aliases: list[str]) -> None:
+        entries = self._load()
+        entries[str(actress_id)] = {
+            "aliases": [x for x in aliases if isinstance(x, str)],
+            "ts": time.time(),
+        }
+        payload = {"version": self.VERSION, "entries": entries}
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_name(self._path.name + ".tmp")
+            tmp.write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            os.replace(tmp, self._path)
+        except Exception:  # noqa: BLE001 - 缓存失败不影响抓取
+            pass
+
+
 # ---------- 配置 ----------
 
 class Fc2DbConfig(BaseModel):  # type: ignore[misc]
