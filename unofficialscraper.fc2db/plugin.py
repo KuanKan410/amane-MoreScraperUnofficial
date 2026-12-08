@@ -247,6 +247,19 @@ def _is_challenge(text: str) -> bool:
     return any(marker in low for marker in _CHALLENGE_MARKERS)
 
 
+_AGE_GATE_MARKERS = (
+    "<title>年齢確認</title>",
+    "このサイトには成人向けの表現",
+    "__verify_age__",
+)
+
+
+def _is_age_gate(text: str) -> bool:
+    """页面是不是站点的年龄确认页（不是 Cloudflare 挑战）。"""
+    head = (text or "")[:8000]
+    return any(marker in head for marker in _AGE_GATE_MARKERS)
+
+
 # ---------- 纯函数：文本 / 作品页解析 ----------
 
 _TAG_STRIP_RE = re.compile(r"<[^>]+>")
@@ -738,22 +751,26 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
             return self._miss(number, [err])
         if not html:
             return self._miss(number, ["空响应"])
-        if _is_challenge(html):
+        if _is_challenge(html) or _is_age_gate(html):
             self._log("撞到 Cloudflare 挑战页 → 申请会话")
             if not await self._ensure_session(url):
                 return self._miss(number, ["Cloudflare 挑战没过"])
             html, err = await self._get(url)
             if err:
                 return self._miss(number, [err])
-            if not html or _is_challenge(html):
+            if not html or _is_challenge(html) or _is_age_gate(html):
                 return self._miss(number, ["过挑战后仍是挑战页"])
 
         data = extract_work_fields(html)
         if not data["title"]:
             return self._miss(number, ["详情页没有标题（站点可能改版 / 未收录）"])
         if self._config.verify_number:
-            page_number = (data["number"] or "").lstrip("0")
-            if page_number and page_number != canonical:
+            if not data["number"]:
+                return self._miss(
+                    number, ["详情页没有商品ID（可能撞年龄确认页或站点改版）"]
+                )
+            page_number = data["number"].lstrip("0")
+            if page_number != canonical:
                 return self._miss(
                     number, [f"详情页番号不符：页面 {data['number']} ≠ 目标 {canonical}"]
                 )
@@ -805,12 +822,12 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
                 html, err = await self._get(url)
         if err or not html:
             return []
-        if _is_challenge(html):
+        if _is_challenge(html) or _is_age_gate(html):
             self._log(f"女优 {actress_id} 页撞挑战 → 申请会话")
             if not await self._ensure_session(url):
                 return []
             html, err = await self._get(url)
-            if err or not html or _is_challenge(html):
+            if err or not html or _is_challenge(html) or _is_age_gate(html):
                 return []
         aliases = extract_aliases(html)
         if self._config.debug_save_pages:
@@ -1121,8 +1138,11 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
             str(self._session.get("cookie_header") or "")
             or self._config.cookie.strip()
         ).strip()
-        if cookie:
-            headers["Cookie"] = cookie
+        parts = [part.strip() for part in cookie.split(";") if part.strip()]
+        if not any(part.startswith("mdb_age_gate_confirmed=") for part in parts):
+            parts.append("mdb_age_gate_confirmed=1")
+        if parts:
+            headers["Cookie"] = "; ".join(parts)
         return headers
 
     async def check_connectivity(self):
@@ -1144,7 +1164,7 @@ class Fc2DbProvider(FilmSourceProvider):  # type: ignore[misc]
             return cls.failed(
                 reason or FailureReason.NETWORK, url=url, http_status=status
             )
-        if _is_challenge(text):
+        if _is_challenge(text) or _is_age_gate(text):
             return cls.skipped(
                 "missing_credential", detail="cf_clearance", url=url, http_status=200
             )
